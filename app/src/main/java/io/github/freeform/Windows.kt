@@ -353,6 +353,8 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 config.density != before.density
         ) {
             tasks.values.forEach { it.reconfigure() }
+        } else if (config.cornerAuto != before.cornerAuto || config.cornerRadiusDp != before.cornerRadiusDp) {
+            tasks.values.forEach { it.refreshCornerRadius() }
         }
         if (before != config) {
             sidebar.refresh()
@@ -618,13 +620,23 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         Log.i(TAG, "task $id appeared ${task.mode} ${task.box}")
     }
 
-    fun removed(id: Int) {
-        pendingOpenTransitions.remove(id)
+    fun removed(id: Int, checkAlive: Boolean = false) {
         val task = tasks[id]
         if (task == null) {
+            pendingOpenTransitions.remove(id)
             closingIds.remove(id)
             return
         }
+        if (checkAlive) {
+            val live = recentTasks().firstOrNull { it.taskId == id && it.tokenHandle == task.token }
+            if (live != null && live.mode == FREEFORM &&
+                ((live.isRunning && live.numActivities > 0) || task.info.baseIntent.temporaryWindow)
+            ) {
+                Log.i(TAG, "ignored premature removal for live task $id (running=${live.isRunning} activities=${live.numActivities})")
+                return
+            }
+        }
+        pendingOpenTransitions.remove(id)
         closingIds.add(id)
         task.dismissRemoved()
     }
@@ -792,22 +804,39 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             ).toFloat()
         }
 
+    val animationSpeed
+        get() = (config.animationSpeed / 100f).coerceIn(0.5f, 2f)
+
     // Match floating/mini window corners proportionally to the physical screen corners
-    // when the display is rounded; fall back to upstream dp(12)/dp(18) on square screens.
+    // when cornerAuto is enabled; otherwise scale from the user's custom dp radius.
     fun windowRadius(width: Float, small: Boolean = false): Float {
+        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
+        if (!config.cornerAuto) {
+            val baseDp = if (config.cornerRadiusDp >= 0) config.cornerRadiusDp else DEFAULT_CORNER_RADIUS_DP
+            val custom = baseDp * density
+            val ref = short * 0.7f
+            val scaled = if (small) custom * (width / ref).coerceAtMost(1f) else custom
+            return scaled.coerceIn(0f, width / 2f)
+        }
         val base = dp(if (small) 12 else 18).toFloat()
         val display = displayRadius
         if (display <= 0f) return base
-        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
         return (display * (width / short)).coerceIn(base, display)
     }
 
     fun flymeCornerRadius(frame: RectF): Float {
-        val fallback = min(frame.width(), frame.height()) / 16f
+        val shortSide = min(frame.width(), frame.height())
+        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
+        if (!config.cornerAuto) {
+            val baseDp = if (config.cornerRadiusDp >= 0) config.cornerRadiusDp else DEFAULT_CORNER_RADIUS_DP
+            val custom = baseDp * density
+            val ref = short * 0.7f
+            return (custom * (shortSide / ref).coerceAtMost(1f)).coerceIn(0f, shortSide / 2f)
+        }
+        val fallback = shortSide / 16f
         val display = displayRadius
         if (display <= 0f) return fallback
-        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
-        return (display * (min(frame.width(), frame.height()) / short)).coerceIn(fallback, display)
+        return (display * (shortSide / short)).coerceIn(fallback, display)
     }
     val flymeNavigationInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())

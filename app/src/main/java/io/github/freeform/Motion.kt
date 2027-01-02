@@ -62,11 +62,13 @@ class Motion {
 }
 
 // A changing drag target does not restart the spring at zero velocity on every MOVE.
-class Follow(private val box: RectF, response: Float = .15f, private val render: () -> Unit) :
+class Follow(
+    private val box: RectF,
+    private val baseResponse: Float = .15f,
+    private val speedProvider: () -> Float = { 1f },
+    private val render: () -> Unit,
+) :
     Choreographer.FrameCallback {
-    private val frequency = (2 * PI / response).toFloat()
-    private val stiffness = frequency * frequency
-    private val damping = 2 * .86f * frequency
     val goal = RectF()
     private val v = FloatArray(4)
     private var last = 0L
@@ -87,6 +89,10 @@ class Follow(private val box: RectF, response: Float = .15f, private val render:
     }
 
     override fun doFrame(frameTimeNanos: Long) {
+        val response = (baseResponse / speedProvider().coerceIn(0.5f, 2f)).coerceAtLeast(0.05f)
+        val frequency = (2 * PI / response).toFloat()
+        val stiffness = frequency * frequency
+        val damping = 2 * .86f * frequency
         var dt = ((frameTimeNanos - last) * 1e-9f).coerceIn(0f, .064f)
         last = frameTimeNanos
         while (dt > 0) {

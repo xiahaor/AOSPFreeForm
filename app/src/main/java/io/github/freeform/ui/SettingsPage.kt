@@ -1,9 +1,16 @@
 package io.github.freeform.ui
 
+import android.view.RoundedCorner
+import android.view.WindowManager
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import io.github.freeform.Config
+import io.github.freeform.DEFAULT_CORNER_RADIUS_DP
+import io.github.freeform.animationSpeedRange
+import io.github.freeform.cornerRadiusDpRange
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import androidx.compose.ui.unit.Dp
@@ -26,6 +33,31 @@ fun SettingsPage(
     onShowAbout: () -> Unit,
     bottomPadding: Dp,
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current.density
+    val displayRadiusPx = remember(context) {
+        context.getSystemService(WindowManager::class.java)
+            ?.currentWindowMetrics?.windowInsets?.let { insets ->
+                maxOf(
+                    insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+                    insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0,
+                    insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+                    insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
+                )
+            } ?: 0
+    }
+    val displayRadiusDp = (displayRadiusPx / density).roundToInt()
+    val autoSummary = if (displayRadiusPx > 0) {
+        "当前动态读取：屏幕圆角 ${displayRadiusDp}dp"
+    } else {
+        "当前动态读取：直角屏幕，默认 ${DEFAULT_CORNER_RADIUS_DP}dp"
+    }
+    val defaultCustomDp = if (displayRadiusPx > 0) {
+        (displayRadiusPx * 0.7f / density).roundToInt().coerceIn(cornerRadiusDpRange)
+    } else {
+        DEFAULT_CORNER_RADIUS_DP
+    }
+    val currentRadiusDp = if (config.cornerRadiusDp >= 0) config.cornerRadiusDp else defaultCustomDp
     MiuixPage(
         title = "设置",
         bottomPadding = bottomPadding,
@@ -88,6 +120,29 @@ fun SettingsPage(
                 CardItem("density") {
                     AdjustPreference("窗内显示大小", config.density, 70..140) {
                         edit(config.copy(density = it))
+                    }
+                },
+                CardItem("cornerAuto") {
+                    SwitchPreference(
+                        title = "跟随屏幕圆角",
+                        summary = autoSummary,
+                        checked = config.cornerAuto,
+                        onCheckedChange = { checked ->
+                            val nextDp = if (!checked && config.cornerRadiusDp < 0) defaultCustomDp else config.cornerRadiusDp
+                            edit(config.copy(cornerAuto = checked, cornerRadiusDp = nextDp))
+                        },
+                    )
+                },
+                CardItem("cornerRadiusDp") {
+                    if (!config.cornerAuto) {
+                        AdjustPreference("圆角大小", currentRadiusDp, cornerRadiusDpRange, unit = "dp") {
+                            edit(config.copy(cornerRadiusDp = it))
+                        }
+                    }
+                },
+                CardItem("animationSpeed") {
+                    AdjustPreference("缩放动画速度", config.animationSpeed, animationSpeedRange) {
+                        edit(config.copy(animationSpeed = it))
                     }
                 },
                 CardItem("locked") {
@@ -283,12 +338,13 @@ private fun AdjustPreference(
     title: String,
     value: Int,
     range: IntRange,
+    unit: String = "%",
     onChange: (Int) -> Unit,
 ) {
     SliderPreference(
         title = title,
         value = value.toFloat(),
-        valueText = "$value%",
+        valueText = "$value$unit",
         valueRange = range.first.toFloat()..range.last.toFloat(),
         steps = range.last - range.first - 1,
         onValueChange = { onChange(it.roundToInt()) },

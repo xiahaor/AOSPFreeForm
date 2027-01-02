@@ -127,16 +127,6 @@ class Entry : XposedModule() {
         // Clear All / swipe-dismiss removes tasks from RecentTasks immediately,
         // while slow processes may take up to 10s (destroyTimeout) before firing
         // onTaskVanished. Drop their bubbles/overlays as soon as removal begins.
-        val taskRemovedHook: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
-            if (chain.thisObject?.javaClass == stack) {
-                val arg = chain.getArg(0)
-                val id = if (arg is RunningTaskInfo) arg.taskId else arg as Int
-                windows.closingIds.add(id)
-                windows.pendingOpenTransitions.remove(id)
-                windows.main.post { windows.removed(id) }
-            }
-            chain.proceed()
-        }
         val hookedRemoved = mutableSetOf<String>()
         fun hookRemovalMethods(cls: Class<*>?) {
             cls?.declaredMethods?.filter {
@@ -145,7 +135,20 @@ class Entry : XposedModule() {
                         (it.parameterTypes[0] == RunningTaskInfo::class.java || it.parameterTypes[0] == Int::class.javaPrimitiveType))
             }?.forEach { m ->
                 val sig = "${m.name}(${m.parameterTypes.joinToString(",") { it.name }})"
-                if (hookedRemoved.add(sig)) hook(m).intercept(taskRemovedHook)
+                if (!hookedRemoved.add(sig)) return@forEach
+                val checkAlive = m.name == "onTaskRemovalStarted"
+                hook(m).intercept { chain ->
+                    if (chain.thisObject?.javaClass == stack) {
+                        val arg = chain.getArg(0)
+                        val id = if (arg is RunningTaskInfo) arg.taskId else arg as Int
+                        if (!checkAlive) {
+                            windows.closingIds.add(id)
+                            windows.pendingOpenTransitions.remove(id)
+                        }
+                        windows.main.post { windows.removed(id, checkAlive) }
+                    }
+                    chain.proceed()
+                }
             }
         }
         hookRemovalMethods(stack)
@@ -640,25 +643,69 @@ class Entry : XposedModule() {
             }
             // Shell can group an activity handoff as a CLOSE, leaving the
             // incoming page transparent until the finish transaction.
-            if (changes.size == 2 && (windows.relays.isNotEmpty() || windows.transforms.isNotEmpty())) {
-                val outgoing = changes.firstOrNull { it!!.call("getMode") in listOf(2, 4) }
-                val incoming = changes.firstOrNull { it!!.call("getMode") in listOf(1, 3) }
+            // A concurrent bounds configure() on the freeform task or a MOVE_TO_TOP
+            // on the underlying fullscreen app can add extra task CHANGE entries.
+            if (changes.size >= 2 && (windows.relays.isNotEmpty() || windows.transforms.isNotEmpty())) {
+                val outgoing = changes.firstOrNull { it!!.call("getTaskInfo") == null && it.call("getMode") in listOf(2, 4) }
+                val incoming = changes.firstOrNull { it!!.call("getTaskInfo") == null && it.call("getMode") in listOf(1, 3) }
                 if (outgoing != null && incoming != null) {
-                    val relay = if (windows.relays.isEmpty()) null else windows.takeRelay(outgoing, incoming)
-                    if (relay != null || isLinkHandoff(windows, outgoing, incoming)) {
-                        val t = chain.getArg(2) as SurfaceControl.Transaction
-                        val page = incoming.call("getLeash") as SurfaceControl
-                        t.setVisibility(outgoing.call("getLeash") as SurfaceControl, false)
-                            .setVisibility(page, true)
-                            .setAlpha(page, 1f)
-                        relay?.coverShare(t)
-                        t.apply()
-                        val finish = chain.getArg(4)!!
-                        Handler(Looper.myLooper()!!).post {
-                            finish.call("onTransitionFinished", null)
-                            if (relay != null) windows.main.post { relay.revealShare() }
+                    val relayTaskId =
+                        if (Build.VERSION.SDK_INT >= 37)
+                            (outgoing.call("getActivityTransitionInfo")?.call("getTaskId") as? Int)
+                                ?.takeIf { it == incoming.call("getActivityTransitionInfo")?.call("getTaskId") }
+                        else null
+                    val freeformChanges = mutableListOf<SurfaceControl>()
+                    val extrasOk = changes.all { item ->
+                        item === outgoing || item === incoming || run {
+                            val other = item?.call("getTaskInfo") as? RunningTaskInfo ?: return@run false
+                            if (item.call("getMode") != 6) return@run false
+                            when (other.mode) {
+                                1 -> true
+                                FREEFORM -> {
+                                    if (relayTaskId != null && other.taskId != relayTaskId) return@run false
+                                    (item.call("getLeash") as? SurfaceControl)?.let { freeformChanges += it }
+                                    true
+                                }
+                                else -> false
+                            }
                         }
-                        return@handler true
+                    }
+                    if (extrasOk) {
+                        val relay = if (windows.relays.isEmpty()) null else windows.takeRelay(outgoing, incoming)
+                        if (relay != null || isLinkHandoff(windows, outgoing, incoming)) {
+                            val t = chain.getArg(2) as SurfaceControl.Transaction
+                            val end = chain.getArg(3) as SurfaceControl.Transaction
+                            val page = incoming.call("getLeash") as SurfaceControl
+                            val outLeash = outgoing.call("getLeash") as SurfaceControl
+                            t.setVisibility(outLeash, false)
+                                .setVisibility(page, true)
+                                .setAlpha(page, 1f)
+                            end.setVisibility(outLeash, false)
+                                .setVisibility(page, true)
+                                .setAlpha(page, 1f)
+                            fun protectTask(tx: SurfaceControl.Transaction) {
+                                relay?.coverShare(tx)
+                                if (relayTaskId != null) {
+                                    val frame = windows.transforms[relayTaskId]
+                                    if (frame != null) {
+                                        if (relay == null) frame.applyTo(tx)
+                                        for (sc in freeformChanges) if (sc.isValid) frame.copy(sc = sc).applyTo(tx)
+                                    } else {
+                                        for (sc in freeformChanges) if (sc.isValid) tx.setAlpha(sc, 0f)
+                                    }
+                                }
+                            }
+                            protectTask(t)
+                            protectTask(end)
+                            t.apply()
+                            val finish = chain.getArg(4)!!
+                            Handler(Looper.myLooper()!!).post {
+                                protectTask(end)
+                                finish.call("onTransitionFinished", null)
+                                if (relay != null) windows.main.post { relay.revealShare() }
+                            }
+                            return@handler true
+                        }
                     }
                 }
             }

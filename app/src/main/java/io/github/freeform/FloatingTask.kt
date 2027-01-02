@@ -185,7 +185,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         get() = captionSpace - topSpace
 
     private var changed = SystemClock.uptimeMillis()
-    val follow = Follow(box, render = ::render)
+    val follow = Follow(box, speedProvider = { host.animationSpeed }, render = ::render)
     private val motion = Motion()
     private var shellFinish: (() -> Unit)? = null
     var cover = 0f
@@ -640,6 +640,14 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     // to Flyme's original min(w, h) / 16f on square displays.
     private fun flymeRadius(frame: RectF) = host.flymeCornerRadius(frame)
 
+    internal fun refreshCornerRadius() {
+        if (shellFullscreen || exiting || closing || moving) return
+        radius = if (host.config.flyme) {
+            if (mode == Mode.PINNED) dp(9).toFloat() else flymeRadius(box)
+        } else host.windowRadius(box.width(), mode == Mode.MINI)
+        render()
+    }
+
     private fun stableStyle() {
         border = if (mode == Mode.MINI && !host.config.flyme) 1f else 0f
         cover = if (mode == Mode.PINNED) 1f else 0f
@@ -739,7 +747,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 if (parked) flymeRadius(frame) else radius,
                 if (parked) 0f else alpha,
                 visible || exiting,
-                maxCornerRadius = host.displayRadius.takeIf { it > 0f } ?: host.dp(56).toFloat(),
+                maxCornerRadius = if (!host.config.cornerAuto) {
+                    val custom = (if (host.config.cornerRadiusDp >= 0) host.config.cornerRadiusDp else DEFAULT_CORNER_RADIUS_DP) * host.density
+                    max(host.displayRadius.takeIf { it > 0f } ?: host.dp(56).toFloat(), custom)
+                } else {
+                    host.displayRadius.takeIf { it > 0f } ?: host.dp(56).toFloat()
+                },
             )
         host.transforms[id] = t
         val transaction = SurfaceControl.Transaction()
@@ -887,7 +900,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (move == FlymeMove.CLOSE) to.inset(to.width() * .05f, to.height() * .05f)
         if (move != null && initialDecor > 0f && toMini)
             flymeExitBar = RectF(start)
-        val duration = move?.millis ?: ms
+        val speed = host.animationSpeed
+        val duration = ((move?.millis ?: ms) / speed).roundToLong().coerceAtLeast(1L)
         motion.play(
             duration,
             {
@@ -897,7 +911,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 finishTransition()
                 done()
             },
-        ) { s, end ->
+        ) { rawSeconds, end ->
+            val s = rawSeconds * speed
             if (end) {
                 settleTarget.setEmpty()
                 flymeBarActive = false
@@ -1106,8 +1121,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val damping = if (snap.minimized) 1f else .75f
         val x = PinSpring(box.left, target.left, vx, damping)
         val y = PinSpring(box.top, target.top, vy, damping)
+        val speed = host.animationSpeed
         // The springs stop independently. The animator only bounds their lifetime.
-        motion.play(1500) { seconds, end ->
+        motion.play((1500 / speed).roundToLong().coerceAtLeast(1L)) { rawSeconds, end ->
+            val seconds = rawSeconds * speed
             box.offsetTo(x.at(seconds), y.at(seconds))
             if (snap.minimized) {
                 cover = handleFade.getInterpolation((seconds / .2f).coerceAtMost(1f))
@@ -1144,8 +1161,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val limit = if (host.wideScreen) 2000f else 8000f
         val y = PinSpring(top, settleTarget.top, vy.coerceIn(-limit, limit))
         handleAlpha = 1f
-        motion.play(1500) { seconds, end ->
-            val current = y.at(seconds)
+        val speed = host.animationSpeed
+        motion.play((1500 / speed).roundToLong().coerceAtLeast(1L)) { rawSeconds, end ->
+            val current = y.at(rawSeconds * speed)
             if (end || y.settled) return@play settleMiniPin()
             val progress = (current - top) / distance
             handle.offsetTo(mix(left, settleTarget.left, progress), current)
@@ -1363,8 +1381,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             host.decor.invalidate()
         }
         settleTarget.set(animation.target)
-        motion.play(move?.millis ?: 620, ::dispose) { s, end ->
+        val speed = host.animationSpeed
+        motion.play(((move?.millis ?: 620) / speed).roundToLong().coerceAtLeast(1L), ::dispose) { rawSeconds, end ->
             if (isPreempted()) return@play
+            val s = rawSeconds * speed
             val size = if (end) 1f else move?.scale(s) ?: spring(s, .95f, .38f).coerceAtMost(1f)
             // Flyme finishes translation and radius together, at 250 ms for MINI.
             val position = if (end) 1f else move?.radiusProgress(s, size) ?: spring(s, .85f, .55f)

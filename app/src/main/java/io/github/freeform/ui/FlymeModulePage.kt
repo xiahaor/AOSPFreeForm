@@ -18,6 +18,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.platform.ComposeView
 import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import io.github.freeform.Config
+import io.github.freeform.DEFAULT_CORNER_RADIUS_DP
+import io.github.freeform.animationSpeedRange
+import io.github.freeform.cornerRadiusDpRange
 import io.github.freeform.flymeSizeRange
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -144,18 +147,52 @@ fun FlymeModulePage(config: Config, edit: (Config) -> Unit) {
                     toggle("横屏右侧小窗", "关闭后，横屏小窗和“更多应用”固定在左侧", current.flymeRightWindow) { update(current.copy(flymeRightWindow = it)) }
                     toggle("关闭小窗时结束任务", "关闭后从最近任务移除", current.flymeRemoveOnClose) { update(current.copy(flymeRemoveOnClose = it)) }
                     section("显示大小")
-                    fun slider(title: String, range: IntRange, value: Int, save: (Int) -> Unit) {
+                    fun slider(title: String, range: IntRange, value: Int, unit: String = "%", save: (Int) -> Unit): LinearLayout {
                         val panel = LinearLayout(ctx).apply {
                             orientation = LinearLayout.VERTICAL
                             setPadding(dp(16), dp(14), dp(16), dp(4))
                         }
                         val label = text("", 13f).apply { setTextColor(gray) }
                         panel.addView(label)
-                        panel.addView(FlymeSizeSlider(ctx, title, range, value, label, save), -1, dp(48))
+                        panel.addView(FlymeSizeSlider(ctx, title, range, value, label, save, unit), -1, dp(48))
                         card().addView(panel)
+                        return panel
+                    }
+                    val displayRadiusPx = ctx.getSystemService(android.view.WindowManager::class.java)
+                        ?.currentWindowMetrics?.windowInsets?.let { insets ->
+                            maxOf(
+                                insets.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+                                insets.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0,
+                                insets.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+                                insets.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
+                            )
+                        } ?: 0
+                    val displayRadiusDp = kotlin.math.round(displayRadiusPx / density).toInt()
+                    val autoSummary = if (displayRadiusPx > 0) {
+                        "当前动态读取：屏幕圆角 ${displayRadiusDp}dp"
+                    } else {
+                        "当前动态读取：直角屏幕，默认 ${DEFAULT_CORNER_RADIUS_DP}dp"
+                    }
+                    val defaultCustomDp = if (displayRadiusPx > 0) {
+                        kotlin.math.round(displayRadiusPx * 0.7f / density).toInt().coerceIn(cornerRadiusDpRange)
+                    } else {
+                        DEFAULT_CORNER_RADIUS_DP
                     }
                     slider("小窗大小", flymeSizeRange, current.flymeSize) { update(current.copy(flymeSize = it)) }
                     slider("窗内显示大小", 70..140, current.density) { update(current.copy(density = it)) }
+                    slider("缩放动画速度", animationSpeedRange, current.animationSpeed) { update(current.copy(animationSpeed = it)) }
+                    toggle("跟随屏幕圆角", autoSummary, current.cornerAuto) { checked ->
+                        val nextDp = if (!checked && current.cornerRadiusDp < 0) defaultCustomDp else current.cornerRadiusDp
+                        update(current.copy(cornerAuto = checked, cornerRadiusDp = nextDp))
+                    }
+                    val customRadiusPanel = slider(
+                        "圆角大小",
+                        cornerRadiusDpRange,
+                        if (current.cornerRadiusDp >= 0) current.cornerRadiusDp else defaultCustomDp,
+                        unit = "dp",
+                    ) { update(current.copy(cornerRadiusDp = it)) }
+                    customRadiusPanel.tag = "cornerRadiusPanel"
+                    customRadiusPanel.visibility = if (current.cornerAuto) View.GONE else View.VISIBLE
                     section("入口")
                     toggle("贴边隐藏", "", current.edge) { update(current.copy(edge = it)) }
                     toggle("持续通知小窗入口", "", current.ongoingNotifications) { update(current.copy(ongoingNotifications = it)) }
@@ -166,6 +203,12 @@ fun FlymeModulePage(config: Config, edit: (Config) -> Unit) {
                 }, update = { root ->
                     root.findViewWithTag<FlymeSizeSlider>("小窗大小").progress = config.flymeSize
                     root.findViewWithTag<FlymeSizeSlider>("窗内显示大小").progress = config.density
+                    root.findViewWithTag<FlymeSizeSlider>("缩放动画速度").progress = config.animationSpeed
+                    root.findViewWithTag<View>("cornerRadiusPanel")?.visibility =
+                        if (config.cornerAuto) View.GONE else View.VISIBLE
+                    if (config.cornerRadiusDp >= 0) {
+                        root.findViewWithTag<FlymeSizeSlider>("圆角大小")?.progress = config.cornerRadiusDp
+                    }
                 })
             }
         }

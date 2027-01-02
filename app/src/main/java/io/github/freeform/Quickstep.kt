@@ -501,11 +501,21 @@ private class OverviewGesture(private val host: Quickstep) {
             ).toFloat()
         } ?: 0f
         val short = minOf(root?.rootView?.width ?: 0, root?.rootView?.height ?: 0).toFloat()
-        val targetRadius = if (flymeSwipe) {
+        val cornerAuto = host.prefs.getBoolean("cornerAuto", true)
+        val density = host.app.resources.displayMetrics.density
+        val targetRadius = if (!cornerAuto) {
+            val baseDp = host.prefs.getInt("cornerRadiusDp", -1).let {
+                if (it < 0) DEFAULT_CORNER_RADIUS_DP else it.coerceIn(cornerRadiusDpRange)
+            }
+            val custom = baseDp * density
+            val ref = if (short > 0f) short * 0.7f else 1f
+            val side = if (flymeSwipe) minOf(box.width(), box.height()) else dest.width()
+            (custom * (side / ref).coerceAtMost(1f)).coerceIn(0f, minOf(box.width(), box.height()) / 2f)
+        } else if (flymeSwipe) {
             val fallback = minOf(box.width(), box.height()) / 16f
             if (display > 0f && short > 0f) (display * (minOf(box.width(), box.height()) / short)).coerceIn(fallback, display) else fallback
-        } else if (split) 20 * host.app.resources.displayMetrics.density else {
-            val base = 12 * host.app.resources.displayMetrics.density
+        } else if (split) 20 * density else {
+            val base = 12 * density
             if (display > 0f && short > 0f) (display * dest.width() / short).coerceIn(base, display) else base
         }
         radius = mix(radius, targetRadius, p)

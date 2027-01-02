@@ -10,10 +10,17 @@ const val GROUP = "windows"
 
 internal val flymeSizeRange = 60..95
 internal const val FLYME_DEFAULT_SIZE = 80
+internal val cornerRadiusDpRange = 0..64
+internal const val DEFAULT_CORNER_RADIUS_DP = 18
+internal val animationSpeedRange = 50..200
+internal const val DEFAULT_ANIMATION_SPEED = 100
 
 data class Config(
     val enabled: Boolean = true,
     val density: Int = 100,
+    val cornerAuto: Boolean = true,
+    val cornerRadiusDp: Int = -1,
+    val animationSpeed: Int = DEFAULT_ANIMATION_SPEED,
     val width: Int = 70,
     val height: Int = 112,
     val locked: Boolean = true,
@@ -64,6 +71,9 @@ data class Config(
             .putString("flymeMenuItems", flymeApps.joinToString(","))
             .putBoolean("enabled", enabled)
             .putInt("density", density)
+            .putBoolean("cornerAuto", cornerAuto)
+            .putInt("cornerRadiusDp", cornerRadiusDp)
+            .putInt("animationSpeed", animationSpeed)
             .putInt("width", width)
             .putInt("height", height)
             .putBoolean("locked", locked)
@@ -89,6 +99,9 @@ data class Config(
             Config(
                 p.getBoolean("enabled", true),
                 p.getInt("density", 100),
+                p.getBoolean("cornerAuto", true),
+                p.getInt("cornerRadiusDp", -1).let { if (it < 0) -1 else it.coerceIn(cornerRadiusDpRange) },
+                p.getInt("animationSpeed", DEFAULT_ANIMATION_SPEED).coerceIn(animationSpeedRange),
                 p.getInt("width", 70),
                 p.getInt("height", 112),
                 p.getBoolean("locked", true),

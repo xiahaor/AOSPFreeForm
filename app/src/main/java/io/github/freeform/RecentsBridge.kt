@@ -208,7 +208,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
     private var landing = false
     private var prepared = emptyList<FloatingTask>()
     private var focusedBefore: FloatingTask? = null
-    private val follow = Follow(curtain.box, .29f) { curtain.invalidate() }
+    private val follow = Follow(curtain.box, .29f, speedProvider = { host.animationSpeed }) { curtain.invalidate() }
     private var controlsReady = false
     private var drawn = false
     private var waiting = false
@@ -457,13 +457,15 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                 host.convert(task, Launch(dest, null, false, Origin.HOT))
             }
         }
+        val speed = host.animationSpeed
         motion.play(
-            if (release != null) FlymeMove.MOVE_PIN.millis else 505,
+            ((if (release != null) FlymeMove.MOVE_PIN.millis else 505) / speed).toLong().coerceAtLeast(1L),
             {
                 landed = true
                 handoff()
             },
-        ) { s, end ->
+        ) { rawSeconds, end ->
+            val s = rawSeconds * speed
             if (release != null) {
                 val move = FlymeMove.MOVE_PIN
                 move.bounds(curtain.box, release, dest, s, move.scale(s), end)

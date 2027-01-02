@@ -380,8 +380,10 @@ internal fun startVanishedFullscreen(
     host.activeVanished[token] = { complete(snapEnd = true) }
     host.main.post {
         if (completed.get() || preempted.get()) return@post
-        motion.play(move?.millis ?: 620, { complete(snapEnd = false) }) { s, end ->
+        val speed = host.animationSpeed
+        motion.play(((move?.millis ?: 620) / speed).toLong().coerceAtLeast(1L), { complete(snapEnd = false) }) { rawSeconds, end ->
             if (completed.get() || preempted.get()) return@play
+            val s = rawSeconds * speed
             val size = if (end) 1f else move?.scale(s) ?: spring(s, .95f, .38f).coerceAtMost(1f)
             val position = if (end) 1f else move?.radiusProgress(s, size) ?: spring(s, .85f, .55f)
             Transaction().use { t ->

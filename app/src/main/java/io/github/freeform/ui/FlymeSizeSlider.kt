@@ -13,6 +13,7 @@ import io.github.freeform.R
 internal class FlymeSizeSlider(
     context: Context, title: String, range: IntRange, initial: Int,
     label: TextView, save: (Int) -> Unit,
+    private val unitSuffix: String = "%",
 ) : SeekBar(context, null, 0) {
     private val unit = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -29,8 +30,8 @@ internal class FlymeSizeSlider(
         max = range.last
         progress = initial
         fun display(value: Int) {
-            label.text = "$title   $value%"
-            stateDescription = "$value%"
+            label.text = "$title   $value$unitSuffix"
+            stateDescription = "$value$unitSuffix"
         }
         display(initial)
         setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
@@ -52,7 +53,7 @@ internal class FlymeSizeSlider(
         val span = width - radius * 2
         paint.color = track
         canvas.drawRoundRect(0f, cy - radius, width.toFloat(), cy + radius, radius, radius, paint)
-        val divisions = (max - min) / 5
+        val divisions = ((max - min) / 5).coerceIn(1, 10)
         for (i in 0..divisions) canvas.drawCircle(radius + span * i / divisions, cy, 3 * unit, paint)
         val cx = radius + span * (progress - min) / (max - min)
         paint.color = blue
