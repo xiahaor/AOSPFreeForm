@@ -110,7 +110,7 @@ class FlymeControls(private val host: Windows) {
         // Every visible Pin is above the shared handler layer, regardless of task order.
         var normal: FloatingTask? = null
         for (t in host.tasks.values.toList().asReversed()) {
-            if (t.exiting) continue
+            if (t.exiting || t.closing) continue
             when (t.mode) {
                 Mode.NORMAL -> if (t.visible) {
                     normal = t
@@ -141,7 +141,7 @@ class FlymeControls(private val host: Windows) {
     fun draw(c: Canvas) {
         val ordered = host.tasks.values.toList().asReversed()
         for (t in ordered) {
-            if (!t.visible && !t.exiting) continue
+            if (t.closing || (!t.visible && !t.exiting)) continue
             val b = t.visual
             c.save()
             for (other in ordered) {

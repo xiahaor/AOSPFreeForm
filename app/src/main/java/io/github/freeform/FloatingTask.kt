@@ -312,7 +312,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         get() = !pendingShare && mode != Mode.PINNED && info.isVisible
 
     internal val dimsBackground
-        get() = visible && mode == Mode.NORMAL && !exiting && !pinningNow
+        get() = visible && mode == Mode.NORMAL && !exiting && !closing && !pinningNow
 
     fun settled() = SystemClock.uptimeMillis() - changed > 450
 
@@ -505,7 +505,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun reconfigure(rotated: Boolean = false) {
-        if (exiting) return
+        if (exiting || closing) return
         if (mode == Mode.MINI && pinningNow) settleMiniPin()
         cancel()
         if (host.config.flyme) {
@@ -681,7 +681,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun render() {
-        if (shellFullscreen || !leash.isValid || host.tasks[id] !== this) return
+        if (shellFullscreen || !leash.isValid || host.tasks[id] !== this || (closing && !exiting)) return
         val crop = clientFrame?.let { Rect(it.crop) } ?: Rect(0, 0, logical.width(), logical.height())
         val w = crop.width()
         val h = crop.height()
@@ -1184,7 +1184,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun restore(previous: Boolean = false, wheelRight: Boolean? = null) {
-        if (shellFullscreen) return
+        if (shellFullscreen || exiting || closing) return
         if (mode == Mode.MINI && host.recents.leaveOverview(id)) return
         if (previous && flymeParkedMini) {
             beginMiniPull()
@@ -1554,6 +1554,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun dispose(restoreSurface: Boolean = true) {
+        val isClosing = closing || id in host.closingIds
+        host.closingIds.remove(id)
+        host.pendingOpenTransitions.remove(id)
         miniMinimized = false
         host.relays.remove(id)
         host.iconLaunches.remove(id)
@@ -1570,7 +1573,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             host.recentlyExited[id] = now
             host.main.postDelayed({ host.recentlyExited.remove(id, now) }, 1000L)
         }
-        if (restoreSurface && leash.isValid && !shellOwnsLeash && !removing && !(temporary && exiting && !expanding)) {
+        if (restoreSurface && leash.isValid && !shellOwnsLeash && !removing && !isClosing && !(temporary && exiting && !expanding)) {
             if (delayedCloseReset) {
                 // Reset geometry immediately while keeping the surface hidden so a rapid
                 // relaunch never inherits a stale freeform scale/crop or flashes fullscreen.
@@ -1595,6 +1598,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     ) {
                         if (closingLeash.isValid &&
                             id !in host.tasks &&
+                            id !in host.vanishedAnimating &&
+                            !host.vanishedPinning.containsKey(id) &&
                             !host.recentQuickstep.containsKey(id)
                         ) {
                             SurfaceControl.Transaction().use {

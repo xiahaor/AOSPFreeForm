@@ -12,6 +12,7 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
     private var layer: SurfaceControl? = null
     private var input: SurfaceControl? = null
     private var anchor: SurfaceControl? = null
+    private var anchorSource: SurfaceControl? = null
     private val bounds = Rect()
     private var task: FloatingTask? = null
     private var detector: GestureDetector? = null
@@ -108,6 +109,13 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         update()
     }
 
+    private fun setAnchor(source: SurfaceControl?) {
+        if (anchorSource === source && (source == null || anchor?.isValid == true)) return
+        anchor?.release()
+        anchorSource = source
+        anchor = source?.takeIf { it.isValid }?.copyForTask()
+    }
+
     private fun topWindow() = host.tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
 
     // Move the existing shade with the first closing frame. Its brightness and
@@ -117,9 +125,9 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         val next = topWindow() ?: return
         task = next
         detector = gestures(next)
-        anchor = next.leash
+        setAnchor(next.leash)
         host.transforms[next.id]?.applyTo(frame)
-        frame.call("setRelativeLayer", layer, next.leash, -1)
+        frame.call("setRelativeLayer", layer, anchor ?: next.leash, -1)
     }
 
     fun update() {
@@ -129,11 +137,11 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         val previous = task
         // Only keep the departing task's Z order during its fade. A later
         // launcher must not follow a task that's now pinned or hidden.
-        val next = top?.leash ?: anchor?.takeIf { taskDim > 0f && it.isValid }
+        val nextSource = top?.leash ?: anchorSource?.takeIf { taskDim > 0f && anchor?.isValid == true }
             ?: wheelSurface?.takeIf { it.isValid }
         val resize = bounds != host.screen
         val needsInput = top != null && input == null
-        if (top === previous && anchor === next && !resize && !needsInput) {
+        if (top === previous && anchorSource === nextSource && (nextSource == null || anchor?.isValid == true) && !resize && !needsInput) {
             applyAlpha(dim)
             return
         }
@@ -142,13 +150,16 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         task = top
         detector = top?.let(::gestures)
         bounds.set(host.screen)
-        anchor = next
+        setAnchor(nextSource)
+        val relative = anchor
         SurfaceControl.Transaction().use { t ->
-            if (next != null) t.call("setRelativeLayer", dim, next, -1)
+            if (relative != null) t.call("setRelativeLayer", dim, relative, -1)
             else t.setLayer(dim, -1)
             t.setCrop(dim, bounds)
             input?.let { t.setCrop(it, bounds).setVisibility(it, top != null) }
-            appliedAlpha = alpha
+            // Never float an orphaned taskDim scrim above fullscreen apps or mini windows
+            // if the departing anchor is already gone.
+            appliedAlpha = if (top == null && relative == null && pickerDim == 0f && wheelDim == 0f) 0f else alpha
             t.setAlpha(dim, appliedAlpha).setVisibility(dim, appliedAlpha > 0f)
             t.apply()
         }
@@ -156,15 +167,19 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         // Flyme Dimmer.AlphaAnimationSpec runs independently of the task's 130 ms close.
         val from = alpha
         val to = if (top != null) .25f else 0f
-        fade.play(200, { if (!active) idle() }) { seconds, end ->
+        fade.play(200, {
+            if (top == null && !active) setAnchor(null)
+            if (!active) idle()
+        }) { seconds, end ->
             taskDim = if (end) to else mix(from, to, seconds / .2f)
             if (end && top == null && active) update() else applyAlpha(dim)
         }
     }
 
     private fun applyAlpha(dim: SurfaceControl) {
-        if (alpha == appliedAlpha) return
-        appliedAlpha = alpha
+        val target = if (task == null && anchor?.isValid != true && pickerDim == 0f && wheelDim == 0f) 0f else alpha
+        if (target == appliedAlpha) return
+        appliedAlpha = target
         SurfaceControl.Transaction().use {
             it.setAlpha(dim, appliedAlpha).setVisibility(dim, appliedAlpha > 0f)
             it.matchAnimationFrame()
@@ -177,7 +192,7 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         fade.stop()
         task = null
         detector = null
-        anchor = null
+        setAnchor(null)
         bounds.setEmpty()
         taskDim = 0f
         pickerDim = 0f

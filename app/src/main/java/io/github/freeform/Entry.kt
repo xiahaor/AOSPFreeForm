@@ -114,7 +114,8 @@ class Entry : XposedModule() {
                     task != null &&
                         task.token == info.tokenHandle &&
                         task.settled() &&
-                        !task.exiting
+                        !task.exiting &&
+                        !task.closing
                 ) {
                     if (task.mode == Mode.MINI && homeVisible) task.exit(false)
                     else if (task.mode == Mode.NORMAL) windows.raise(task)
@@ -130,6 +131,8 @@ class Entry : XposedModule() {
             if (chain.thisObject?.javaClass == stack) {
                 val arg = chain.getArg(0)
                 val id = if (arg is RunningTaskInfo) arg.taskId else arg as Int
+                windows.closingIds.add(id)
+                windows.pendingOpenTransitions.remove(id)
                 windows.main.post { windows.removed(id) }
             }
             chain.proceed()
@@ -160,6 +163,8 @@ class Entry : XposedModule() {
                 val now = SystemClock.uptimeMillis()
                 windows.pendingOpenTransitions[id] = now
                 windows.main.postDelayed({ windows.pendingOpenTransitions.remove(id, now) }, 500L)
+            } else if (target != null && reqType == 2) {
+                windows.pendingOpenTransitions.remove(target.field("taskId") as Int)
             }
             if (windows.transforms.isNotEmpty() && reqType == 4) {
                 if (target != null) {
@@ -172,7 +177,8 @@ class Entry : XposedModule() {
                                 task.token == token &&
                                 task.visible &&
                                 task.mode == Mode.NORMAL &&
-                                !task.exiting
+                                !task.exiting &&
+                                !task.closing
                         ) {
                             Log.i(TAG, "task $id moved to back")
                             task.exit(true)
@@ -211,12 +217,15 @@ class Entry : XposedModule() {
                     val task = chain.getArg(0) as RunningTaskInfo
                     if (method.name == "onTaskVanished" &&
                         !windows.hasPendingOpen(task.taskId) &&
-                        !windows.vanishedPinning.containsKey(task.taskId)
+                        !windows.vanishedPinning.containsKey(task.taskId) &&
+                        task.taskId !in windows.vanishedAnimating &&
+                        task.taskId !in windows.closingIds
                     ) {
                         val floating = windows.tasks[task.taskId]
                         if (floating != null &&
                             !floating.shellFullscreen &&
                             !floating.exiting &&
+                            !floating.closing &&
                             !floating.isPinning &&
                             floating.mode != Mode.PINNED
                         ) {
@@ -256,9 +265,12 @@ class Entry : XposedModule() {
                         if (method.parameterCount == 4) {
                             val start = chain.getArg(2) as SurfaceControl.Transaction
                             val finish = chain.getArg(3) as SurfaceControl.Transaction
-                            windows.transforms[task.taskId]?.let {
-                                it.applyTo(start)
-                                it.applyTo(finish)
+                            val t = windows.tasks[task.taskId]
+                            if (t == null || (!t.closing && !t.exiting)) {
+                                windows.transforms[task.taskId]?.let {
+                                    it.applyTo(start)
+                                    it.applyTo(finish)
+                                }
                             }
                             windows.main.post {
                                 windows.transition(task, method.name == "onTaskOpening")
@@ -284,10 +296,113 @@ class Entry : XposedModule() {
         val mixedHandler = runCatching {
             loader.loadClass(prefix + "transition.DefaultMixedHandler")
         }.getOrNull()
+        class StationaryEntry(val taskId: Int, val taskPrefix: String, val activitySuffix: String, val frame: Transform)
+        val stationaryGuard = ThreadLocal<List<StationaryEntry>>()
+        val inStationaryFixup = ThreadLocal<Boolean>()
+        val txClass = SurfaceControl.Transaction::class.java
+        for (mName in listOf("setPosition", "setWindowCrop", "setCrop", "reparent")) {
+            txClass.declaredMethods.filter {
+                it.name == mName && it.parameterTypes.firstOrNull() == SurfaceControl::class.java
+            }.forEach { m ->
+                hook(m).intercept { chain ->
+                    val entries = stationaryGuard.get()
+                    if (entries == null || inStationaryFixup.get() == true) return@intercept chain.proceed()
+                    val sc = chain.getArg(0) as? SurfaceControl ?: return@intercept chain.proceed()
+                    val name = sc.toString()
+                    when (m.name) {
+                        "setPosition" -> if (m.parameterCount == 3 &&
+                            m.parameterTypes[1] == Float::class.javaPrimitiveType &&
+                            m.parameterTypes[2] == Float::class.javaPrimitiveType
+                        ) {
+                            entries.firstOrNull { name.startsWith(it.taskPrefix) }?.let { entry ->
+                                val args = chain.args.toTypedArray()
+                                args[1] = entry.frame.x
+                                args[2] = entry.frame.y
+                                return@intercept chain.proceed(args)
+                            }
+                        }
+                        "setWindowCrop" -> if (m.parameterCount == 3 &&
+                            m.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                            m.parameterTypes[2] == Int::class.javaPrimitiveType
+                        ) {
+                            entries.firstOrNull { name.startsWith(it.taskPrefix) }?.let { entry ->
+                                val args = chain.args.toTypedArray()
+                                args[1] = entry.frame.crop.width()
+                                args[2] = entry.frame.crop.height()
+                                return@intercept chain.proceed(args)
+                            }
+                        }
+                        "setCrop" -> if (m.parameterCount == 2) {
+                            entries.firstOrNull { name.startsWith(it.taskPrefix) }?.let { entry ->
+                                val args = chain.args.toTypedArray()
+                                args[1] = entry.frame.crop
+                                return@intercept chain.proceed(args)
+                            }
+                        }
+                        "reparent" -> if (m.parameterCount == 2 && name.startsWith("Surface(name=ActivityRecord{")) {
+                            val newParent = chain.getArg(1) as? SurfaceControl
+                            val parentName = newParent?.toString()
+                            if (newParent != null && newParent.isValid &&
+                                parentName?.startsWith("Surface(name=Transition ActivityWrap:") == true
+                            ) {
+                                entries.firstOrNull { name.contains(it.activitySuffix) }?.let { entry ->
+                                    val tx = chain.thisObject as SurfaceControl.Transaction
+                                    inStationaryFixup.set(true)
+                                    try {
+                                        if (entry.frame.sc.isValid) {
+                                            tx.reparent(newParent, entry.frame.sc)
+                                            tx.setPosition(newParent, 0f, 0f)
+                                        }
+                                        return@intercept chain.proceed()
+                                    } finally {
+                                        inStationaryFixup.remove()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    chain.proceed()
+                }
+            }
+        }
         val startAnimationHook: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = handler@{ chain ->
             val infoObj = chain.getArg(1)!!
             val transitionType = infoObj.call("getType") as Int
             val changes = infoObj.call("getChanges") as List<*>
+            fun proceedWithStationary(): Any? {
+                val startTx = chain.getArg(2) as SurfaceControl.Transaction
+                val endTx = chain.getArg(3) as SurfaceControl.Transaction
+                val entries = mutableListOf<StationaryEntry>()
+                for (item in changes) {
+                    val task = item?.call("getTaskInfo") as? RunningTaskInfo ?: continue
+                    if (task.mode != FREEFORM || item.call("getMode") != 6) continue
+                    if (item.call("getStartAbsBounds") != item.call("getEndAbsBounds") ||
+                        item.call("getStartRotation") != item.call("getEndRotation")
+                    ) continue
+                    if (task.taskId in windows.closingIds || task.taskId in windows.vanishedAnimating) continue
+                    val floating = windows.tasks[task.taskId] ?: continue
+                    if (floating.closing || floating.exiting || floating.shellFullscreen) continue
+                    val frame = windows.transforms[task.taskId]?.takeIf { it.visible } ?: continue
+                    val leash = item.call("getLeash") as? SurfaceControl
+                    val target = if (leash != null && leash.isValid) frame.copy(sc = leash) else frame
+                    target.applyTo(startTx)
+                    target.applyTo(endTx)
+                    entries += StationaryEntry(
+                        taskId = task.taskId,
+                        taskPrefix = "Surface(name=Task=${task.taskId}#",
+                        activitySuffix = " t${task.taskId}}#",
+                        frame = target,
+                    )
+                }
+                if (entries.isEmpty()) return chain.proceed()
+                val prev = stationaryGuard.get()
+                stationaryGuard.set(entries)
+                return try {
+                    chain.proceed()
+                } finally {
+                    if (prev == null) stationaryGuard.remove() else stationaryGuard.set(prev)
+                }
+            }
             fun rewriteChangeToFront(change: Any, id: Int, startTx: SurfaceControl.Transaction, endTx: SurfaceControl.Transaction) {
                 (change.call("getSnapshot") as? SurfaceControl)?.takeIf { it.isValid }?.let { snap ->
                     startTx.setVisibility(snap, false).setAlpha(snap, 0f)
@@ -387,7 +502,7 @@ class Entry : XposedModule() {
                         !windows.vanishedPinning.containsKey(task.taskId) &&
                         windows.tasks[task.taskId]?.isPinning != true &&
                         (windows.hasRecentFullscreen(task.taskId, task.tokenHandle) ||
-                            (windows.tasks[task.taskId]?.shellFullscreen != true &&
+                            (windows.tasks[task.taskId]?.let { !it.shellFullscreen && !it.closing && !it.exiting } == true &&
                                 windows.transforms[task.taskId]?.let { it.visible && it.alpha > 0.01f } == true))
                 }
             } else null
@@ -495,19 +610,24 @@ class Entry : XposedModule() {
                     } else if (windows.config.flyme) {
                         val other = item.call("getTaskInfo") as? RunningTaskInfo ?: continue
                         if (other.mode != FREEFORM) continue
+                        if (windows.tasks[other.taskId]?.let { it.closing || it.exiting } == true) continue
                         revealed += other.taskId
                         windows.transforms[other.taskId]?.applyTo(start)
                     }
                 }
                 // Shell owns removal after a result. Animate from the on-screen geometry,
                 // and never restore the full-size task in the finish transaction.
-                if (frame != null) frame.applyTo(start) else start.setVisibility(leash, false)
+                if (frame != null && windows.tasks[info.taskId]?.closing != true) frame.applyTo(start)
+                else start.setVisibility(leash, false)
                 end.setVisibility(leash, false)
                 start.apply()
                 fun done() {
                     shellThread.post {
                         // Shell can reset the exposed task to its unscaled bounds on finish.
-                        for (id in revealed) windows.transforms[id]?.applyTo(end)
+                        for (id in revealed) {
+                            if (windows.tasks[id]?.let { it.closing || it.exiting } != true)
+                                windows.transforms[id]?.applyTo(end)
+                        }
                         finish.call("onTransitionFinished", null)
                     }
                 }
@@ -565,7 +685,7 @@ class Entry : XposedModule() {
                                 }
                         else -> false
                     }
-                } ?: return@handler chain.proceed()
+                } ?: return@handler proceedWithStationary()
             val info = change.call("getTaskInfo") as RunningTaskInfo
             val share = info.baseIntent.shareRequest
             val link = info.baseIntent.isAppLink && change.call("getMode") in listOf(1, 3)
@@ -576,7 +696,7 @@ class Entry : XposedModule() {
                     !link &&
                     !share
             )
-                return@handler chain.proceed()
+                return@handler proceedWithStationary()
             val closing = mutableListOf<SurfaceControl>()
             val relays = mutableListOf<SurfaceControl>()
             val stationary = mutableListOf<Int>()
@@ -635,7 +755,7 @@ class Entry : XposedModule() {
                     relays += item.call("getLeash") as SurfaceControl
                     continue
                 }
-                return@handler chain.proceed()
+                return@handler proceedWithStationary()
             }
             val start = chain.getArg(2) as SurfaceControl.Transaction
             val end = chain.getArg(3) as SurfaceControl.Transaction
@@ -823,7 +943,7 @@ class Entry : XposedModule() {
                         val endRot = change.call("getEndRotation") as Int
                         if (type == 6 && startRot != endRot) {
                             val floating = windows.tasks[task.taskId]
-                            if (floating != null && floating.mode == Mode.MINI && floating.visible && !floating.exiting) {
+                            if (floating != null && floating.mode == Mode.MINI && floating.visible && !floating.exiting && !floating.closing) {
                                 val leash = change.call("getLeash") as SurfaceControl
                                 if (leash.isValid) {
                                     startTx.setAlpha(leash, 0f)
@@ -836,17 +956,27 @@ class Entry : XposedModule() {
                         }
                         val mode = change.call("getMode")
                         if (mode == 6 && change.call("getStartAbsBounds") == change.call("getEndAbsBounds")) {
-                            windows.transforms[task.taskId]?.takeIf { it.visible }?.let {
-                                it.applyTo(startTx)
-                                it.applyTo(finishTx)
+                            val floating = windows.tasks[task.taskId]
+                            if (floating != null && !floating.closing && !floating.exiting && !floating.shellFullscreen &&
+                                task.taskId !in windows.closingIds && task.taskId !in windows.vanishedAnimating
+                            ) {
+                                windows.transforms[task.taskId]?.takeIf { it.visible }?.let {
+                                    val leash = change.call("getLeash") as? SurfaceControl
+                                    val target = if (leash != null && leash.isValid) it.copy(sc = leash) else it
+                                    target.applyTo(startTx)
+                                    target.applyTo(finishTx)
+                                }
                             }
                         }
                         if (mode == 2) {
                             val floating = windows.tasks[task.taskId]
-                            if (floating != null && !floating.exiting && !floating.shellFullscreen) {
+                            if (floating != null && !floating.exiting && !floating.closing && !floating.shellFullscreen) {
                                 floating.closing = true
+                                windows.closingIds.add(task.taskId)
+                                windows.pendingOpenTransitions.remove(task.taskId)
                                 (change.call("getLeash") as? SurfaceControl)?.takeIf { it.isValid }?.let { leash ->
                                     startTx.setVisibility(leash, false).setAlpha(leash, 0f)
+                                    finishTx.setVisibility(leash, false).setAlpha(leash, 0f)
                                 }
                                 windows.main.post { windows.removed(task.taskId) }
                                 continue
@@ -864,12 +994,19 @@ class Entry : XposedModule() {
                     val result = chain.proceed()
                     val token = chain.getArg(0) as IBinder
                     recentsFinish.remove(token)?.let { finish ->
-                        for (frame in windows.transforms.values) if (frame.visible)
-                            frame.applyTo(finish)
+                        for ((id, frame) in windows.transforms) {
+                            if (frame.visible && id !in windows.closingIds &&
+                                windows.tasks[id]?.let { it.closing || it.exiting } != true
+                            ) frame.applyTo(finish)
+                        }
                     }
                     rotationFinish.remove(token)?.let { (finish, ids, endW) ->
                         if (endW > 0 && kotlin.math.abs(windows.screen.width() - endW) < 2) {
-                            for (id in ids) windows.transforms[id]?.takeIf { it.visible }?.applyTo(finish)
+                            for (id in ids) {
+                                if (id !in windows.closingIds &&
+                                    windows.tasks[id]?.let { it.closing || it.exiting } != true
+                                ) windows.transforms[id]?.takeIf { it.visible }?.applyTo(finish)
+                            }
                         }
                     }
                     windows.main.post { windows.afterTransition() }
@@ -880,12 +1017,19 @@ class Entry : XposedModule() {
                     val result = chain.proceed()
                     val token = chain.getArg(0) as IBinder
                     recentsFinish.remove(token)?.let { finish ->
-                        for (frame in windows.transforms.values) if (frame.visible)
-                            frame.applyTo(finish)
+                        for ((id, frame) in windows.transforms) {
+                            if (frame.visible && id !in windows.closingIds &&
+                                windows.tasks[id]?.let { it.closing || it.exiting } != true
+                            ) frame.applyTo(finish)
+                        }
                     }
                     rotationFinish.remove(token)?.let { (finish, ids, endW) ->
                         if (endW > 0 && kotlin.math.abs(windows.screen.width() - endW) < 2) {
-                            for (id in ids) windows.transforms[id]?.takeIf { it.visible }?.applyTo(finish)
+                            for (id in ids) {
+                                if (id !in windows.closingIds &&
+                                    windows.tasks[id]?.let { it.closing || it.exiting } != true
+                                ) windows.transforms[id]?.takeIf { it.visible }?.applyTo(finish)
+                            }
                         }
                     }
                     windows.main.post { windows.afterTransition() }
@@ -974,7 +1118,7 @@ class Entry : XposedModule() {
             val task = windows.tasks[info.taskId] ?: return@onMain null
             windows.transforms[info.taskId]?.takeIf {
                 task.token == info.tokenHandle && task.mode == Mode.NORMAL &&
-                    task.visible && !task.exiting && it.sc === task.leash && it.sc.isValid
+                    task.visible && !task.exiting && !task.closing && it.sc === task.leash && it.sc.isValid
             }
         }
     }

@@ -73,6 +73,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     internal val vanishedAnimating = ConcurrentHashMap.newKeySet<Int>()
     internal val activeVanished = ConcurrentHashMap<IBinder, () -> Unit>()
     internal val pendingOpenTransitions = ConcurrentHashMap<Int, Long>()
+    internal val closingIds = ConcurrentHashMap.newKeySet<Int>()
 
     internal fun hasPendingOpen(id: Int): Boolean {
         val time = pendingOpenTransitions[id] ?: return false
@@ -587,7 +588,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
         val id = info.taskId
         val existing = tasks[id]
-        if (existing != null && existing.token == info.tokenHandle && !existing.shellFullscreen) {
+        if (existing != null && existing.token == info.tokenHandle && !existing.shellFullscreen && !existing.closing) {
             existing.leash.release()
             existing.leash = leash
             if (active()) decor.attach()
@@ -598,6 +599,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         val mini = pendingMini.remove(id) == info.tokenHandle
         vanishedPinning.remove(id)
         recentlyExited.remove(id)
+        closingIds.remove(id)
         dirtyCorners.add(id)
         val task = FloatingTask(this, info, leash)
         tasks[id] = task
@@ -617,7 +619,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
 
     fun removed(id: Int) {
-        val task = tasks[id] ?: return
+        pendingOpenTransitions.remove(id)
+        val task = tasks[id]
+        if (task == null) {
+            closingIds.remove(id)
+            return
+        }
+        closingIds.add(id)
         task.dismissRemoved()
     }
 
@@ -626,6 +634,12 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         if (task.token != info.tokenHandle) return
         // A CHANGE leaves the freeform listener before its animation can start.
         if (task.shellFullscreen) return
+        if (task.closing || task.id in closingIds) {
+            task.dispose(restoreSurface = false)
+            recents.vanished(info.taskId)
+            Log.i(TAG, "task ${info.taskId} left freeform while closing")
+            return
+        }
         // A launcher can move the existing task to fullscreen before Shell sees the reopen.
         // Snapshot its last freeform transform so RemoteTransitionHandler can animate it smoothly.
         val live =
@@ -699,7 +713,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     fun update(info: RunningTaskInfo) {
         val task = tasks[info.taskId] ?: return
-        if (task.token != info.tokenHandle || task.exiting) return
+        if (task.token != info.tokenHandle || task.exiting || task.closing) return
         if (notifications.matches(info)) notifications.take(info)
         val wasVisible = task.info.isVisible
         val changedPage =
@@ -731,7 +745,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     // The default Shell handler may rewrite the leash after the decor callbacks.
     private val syncSurfaces = Runnable {
         tasks.values.forEach { t ->
-            if (!t.exiting && !t.moving) {
+            if (!t.exiting && !t.closing && !t.moving) {
                 t.render()
                 if (t.mode == Mode.MINI) t.releaseFocus()
             }
@@ -749,7 +763,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     fun transition(info: RunningTaskInfo, opening: Boolean) {
         val task = tasks[info.taskId] ?: return
-        if (task.token != info.tokenHandle || task.exiting) return
+        if (task.token != info.tokenHandle || task.exiting || task.closing) return
         if (opening && task.settled() && task.mode != Mode.NORMAL) task.restore() else task.render()
     }
 

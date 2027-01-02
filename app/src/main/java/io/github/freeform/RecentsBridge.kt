@@ -337,7 +337,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                 release()
             }
             "release" -> release(intent.getBooleanExtra("restore", false))
-            "restore" -> host.tasks[id]?.takeIf { it.mode == Mode.MINI }?.restore()
+            "restore" -> host.tasks[id]?.takeIf { it.mode == Mode.MINI && !it.exiting && !it.closing }?.restore()
             "open" -> {
                 val start = intent.getParcelableExtra("start", RectF::class.java)!!
                 host.source(id, start, icon = true)
