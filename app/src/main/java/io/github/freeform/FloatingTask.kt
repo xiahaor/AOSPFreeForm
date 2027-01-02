@@ -340,7 +340,47 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             return r
         }
 
-    fun begin(mini: Boolean, saved: Bundle?, source: Launch?) {
+    class HandoffState(
+        val mode: Mode,
+        val normal: RectF,
+        val logical: Rect,
+        val box: RectF,
+        val direction: Int?,
+        val right: Boolean,
+        val miniAnchor: Float,
+        val flymeWideRight: Boolean,
+        val screenRatio: Boolean?,
+        val cover: Float,
+        val alpha: Float,
+        val decorAlpha: Float,
+        val radius: Float,
+        val border: Float,
+        val opening: Boolean,
+        val elapsedMs: Long,
+    )
+
+    internal val createdAt = SystemClock.uptimeMillis()
+
+    internal fun handoffState() = HandoffState(
+        mode = mode,
+        normal = RectF(normal),
+        logical = Rect(logical),
+        box = RectF(box),
+        direction = lastDirection,
+        right = right,
+        miniAnchor = miniAnchor,
+        flymeWideRight = flymeWideRight,
+        screenRatio = screenRatio,
+        cover = cover,
+        alpha = alpha,
+        decorAlpha = decorAlpha,
+        radius = radius,
+        border = border,
+        opening = opening,
+        elapsedMs = SystemClock.uptimeMillis() - createdAt,
+    )
+
+    fun begin(mini: Boolean, saved: Bundle?, source: Launch?, handoff: HandoffState? = null) {
         updateFrame()
         val onRight = saved?.getBoolean("flymeWideRight") ?: (source?.wheelRight == true)
         flymeWideRight = onRight && host.config.flymeRightWindow
@@ -348,6 +388,64 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             host.relays[id] = Relay(shareEntry, caption)
         else if (temporary && info.field("isTopActivityTransparent") == true)
             info.topActivity?.let { host.relays[id] = Relay(it, caption) }
+        if (handoff != null) {
+            lastDirection = requestedDirection(info.topInfo?.screenOrientation) ?: handoff.direction
+            flymeWideRight = handoff.flymeWideRight && host.config.flymeRightWindow
+            screenRatio = handoff.screenRatio
+            right = handoff.right
+            miniAnchor = handoff.miniAnchor
+            mode = handoff.mode
+            if (lastDirection == handoff.direction && !handoff.logical.isEmpty) {
+                normal.set(handoff.normal)
+                logical.set(handoff.logical)
+            } else if (host.config.flyme) {
+                val g = taskGeometry(lastDirection == 2)
+                logical.set(g.logical)
+                normal.set(g.visible)
+            } else {
+                val bounds = host.launchBounds(lastDirection == 2, taskRatio())
+                val scale = host.initialScale(bounds.width(), bounds.height())
+                logical.set(bounds)
+                normal.set(
+                    bounds.left.toFloat(), bounds.top.toFloat(),
+                    bounds.left + bounds.width() * scale,
+                    bounds.top + bounds.height() * scale,
+                )
+                clamp(normal)
+                logical.set(host.contentBounds(logical, normal))
+            }
+            box.set(handoff.box)
+            configure()
+            stableStyle()
+            cover = handoff.cover
+            alpha = handoff.alpha
+            decorAlpha = handoff.decorAlpha
+            radius = handoff.radius
+            border = handoff.border
+            if (host.config.flyme) Log.i(TAG, "Flyme geometry $id logical=$logical client=$clientFrame normal=$normal scale=$scale")
+            val target = RectF(if (mode == Mode.NORMAL) normal else destination())
+            val needsAnim =
+                handoff.opening ||
+                    handoff.cover > 0.01f ||
+                    handoff.alpha < 0.99f ||
+                    abs(box.width() - target.width()) > 1f ||
+                    abs(box.height() - target.height()) > 1f
+            if (needsAnim) {
+                val baseMs = if (host.config.flyme) 380L else 660L
+                val remaining = (baseMs - handoff.elapsedMs).coerceIn(180L, baseMs)
+                animate(
+                    target,
+                    remaining,
+                    .95f,
+                    .40f,
+                    launch = !host.config.flyme && handoff.opening,
+                )
+            }
+            if (mode == Mode.NORMAL && !pendingShare) tip()
+            render()
+            host.main.postDelayed(settle, 680)
+            return
+        }
         if (saved != null) {
             flymePinLarge = saved.getBoolean("flymePinLarge", false)
             miniAnchor = saved.getFloat("miniAnchor")

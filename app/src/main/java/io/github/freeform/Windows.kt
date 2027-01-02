@@ -74,6 +74,22 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     internal val activeVanished = ConcurrentHashMap<IBinder, () -> Unit>()
     internal val pendingOpenTransitions = ConcurrentHashMap<Int, Long>()
     internal val closingIds = ConcurrentHashMap.newKeySet<Int>()
+    internal val supersededIds = ConcurrentHashMap.newKeySet<Int>()
+
+    private fun isLauncherHandoff(prev: FloatingTask, next: RunningTaskInfo): Boolean {
+        if (prev.exiting || prev.closing || prev.shellFullscreen || prev.temporary) return false
+        if (next.baseIntent.temporaryWindow) return false
+        if (SystemClock.uptimeMillis() - prev.createdAt > 2500L) return false
+        val prevIntent = prev.info.baseIntent
+        val nextIntent = next.baseIntent
+        if (prevIntent.action != Intent.ACTION_MAIN || !prevIntent.hasCategory(Intent.CATEGORY_LAUNCHER))
+            return false
+        if (nextIntent.action != Intent.ACTION_MAIN || !nextIntent.hasCategory(Intent.CATEGORY_LAUNCHER))
+            return false
+        val prevPkg = prev.info.baseActivity?.packageName ?: prevIntent.component?.packageName ?: return false
+        val nextPkg = next.baseActivity?.packageName ?: nextIntent.component?.packageName ?: return false
+        return prevPkg == nextPkg && prevIntent.component != nextIntent.component
+    }
 
     internal fun hasPendingOpen(id: Int): Boolean {
         val time = pendingOpenTransitions[id] ?: return false
@@ -602,9 +618,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         vanishedPinning.remove(id)
         recentlyExited.remove(id)
         closingIds.remove(id)
+        supersededIds.remove(id)
         dirtyCorners.add(id)
-        val task = FloatingTask(this, info, leash)
-        tasks[id] = task
+        // Record iconLaunches before notifications.take() clears the launch cookie so
+        // Shell's startAnimationHook still recognizes this notification OPEN transition.
         if (iconLaunch(info)) iconLaunches.add(id)
         val src =
             notifications.take(info)
@@ -612,7 +629,27 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 ?: (info.baseActivity ?: info.baseIntent.component)?.let {
                     sources.remove(it.packageName)
                 }
-        task.begin(mini, saved, src)
+        val handoffTask =
+            if (saved == null && src == null)
+                tasks.values.lastOrNull { it.id != id && isLauncherHandoff(it, info) }
+            else null
+        val handoff = handoffTask?.let { prev ->
+            val state = prev.handoffState()
+            val prevId = prev.id
+            supersededIds.add(prevId)
+            main.postDelayed({ supersededIds.remove(prevId) }, 5000L)
+            prev.closing = true
+            if (prev.leash.isValid) SurfaceControl.Transaction().use {
+                it.setVisibility(prev.leash, false).setAlpha(prev.leash, 0f).apply()
+            }
+            prev.dispose(restoreSurface = false)
+            Log.i(TAG, "task $id took over launcher handoff from $prevId")
+            state
+        }
+        val task = FloatingTask(this, info, leash)
+        tasks[id] = task
+        if (handoff != null) iconLaunches.add(id)
+        task.begin(mini, saved, src, handoff)
         if (saved == null && task.mode == Mode.NORMAL && !info.focused)
             atm.call("setFocusedTask", id)
         decor.attach()

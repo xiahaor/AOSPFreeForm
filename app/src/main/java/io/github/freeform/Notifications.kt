@@ -218,16 +218,16 @@ class Notifications(private val host: Windows) {
         if (!matches(info)) return null
         val result = Launch(RectF(source!!), notification = true, notificationIcon = pull.icon)
         dismissOnOpen?.let(::dismissOpened)
-        finishLaunch()
+        finishLaunch(restoreBanner = false, invalidate = false)
         return result
     }
 
-    private fun finishLaunch() {
+    private fun finishLaunch(restoreBanner: Boolean = true, invalidate: Boolean = true) {
         host.main.removeCallbacks(timeout)
         cookie = null
         source = null
         dismissOnOpen = null
-        pull.clear()
+        pull.clear(restoreBanner = restoreBanner, invalidate = invalidate, detach = invalidate)
     }
 
     fun draw(canvas: Canvas) = pull.draw(canvas)

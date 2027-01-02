@@ -127,13 +127,21 @@ class NotificationPull(private val host: Windows) {
             drawNotificationCard(canvas, card, host.dp(20).toFloat(), icon, opacity, paint, host)
     }
 
-    fun clear() {
+    fun clear(restoreBanner: Boolean = true, invalidate: Boolean = true, detach: Boolean = true) {
         motion.stop()
         tracker?.recycle()
         tracker = null
-        if (tracking) row?.transitionAlpha = 1f
-        if (row != null && host.tasks.isEmpty() && !host.split.drawing) host.decor.detach()
-        else if (tracking) host.decor.invalidate()
+        val oldRow = row
+        val wasTracking = tracking
+        if (wasTracking && oldRow != null) {
+            if (restoreBanner) oldRow.transitionAlpha = 1f
+            else host.main.postDelayed({
+                if (oldRow.isAttachedToWindow && oldRow.call("isPinned") == true)
+                    oldRow.transitionAlpha = 1f
+            }, 500L)
+        }
+        if (detach && oldRow != null && host.tasks.isEmpty() && !host.split.drawing) host.decor.detach()
+        else if (wasTracking && invalidate) host.decor.invalidate()
         tracking = false
         row = null
         icon = null

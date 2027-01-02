@@ -567,6 +567,30 @@ class Entry : XposedModule() {
                     }
                 }
             }
+            val supersededClose = if (changes.size == 1) changes[0]?.let { item ->
+                val task = item.call("getTaskInfo") as? RunningTaskInfo
+                item.takeIf {
+                    task != null &&
+                        it.call("getMode") == 2 &&
+                        task.mode == FREEFORM &&
+                        task.taskId in windows.supersededIds
+                }
+            } else null
+            if (supersededClose != null) {
+                val info = supersededClose.call("getTaskInfo") as RunningTaskInfo
+                val start = chain.getArg(2) as SurfaceControl.Transaction
+                val end = chain.getArg(3) as SurfaceControl.Transaction
+                val finish = chain.getArg(4)!!
+                val leash = supersededClose.call("getLeash") as? SurfaceControl
+                if (leash != null && leash.isValid) {
+                    start.setVisibility(leash, false).setAlpha(leash, 0f)
+                    end.setVisibility(leash, false).setAlpha(leash, 0f)
+                }
+                start.apply()
+                windows.supersededIds.remove(info.taskId)
+                Handler(Looper.myLooper()!!).post { finish.call("onTransitionFinished", null) }
+                return@handler true
+            }
             val closingPanel = changes.singleOrNull { item ->
                 val task = item!!.call("getTaskInfo") as? RunningTaskInfo
                 task != null &&
@@ -736,9 +760,16 @@ class Entry : XposedModule() {
             val info = change.call("getTaskInfo") as RunningTaskInfo
             val share = info.baseIntent.shareRequest
             val link = info.baseIntent.isAppLink && change.call("getMode") in listOf(1, 3)
+            val managedOpen =
+                change.call("getMode") in listOf(1, 3) &&
+                    windows.tasks[info.taskId]?.let {
+                        !it.exiting && !it.closing && !it.shellFullscreen
+                    } == true &&
+                    windows.transforms.containsKey(info.taskId)
             if (
                 change.call("getMode") != 6 &&
                     !windows.iconLaunch(info) &&
+                    !managedOpen &&
                     info.baseIntent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION == 0 &&
                     !link &&
                     !share
@@ -813,7 +844,8 @@ class Entry : XposedModule() {
             fun compose(t: SurfaceControl.Transaction) {
                 for (id in stationary) windows.transforms[id]?.applyTo(t)
                 val frame = windows.transforms[info.taskId]
-                if (frame == null) t.setAlpha(leash, 0f) else frame.applyTo(t)
+                if (frame == null) t.setAlpha(leash, 0f)
+                else (if (leash.isValid) frame.copy(sc = leash) else frame).applyTo(t)
             }
             // The chooser owns a separate dim surface. Remove both in the
             // opening transaction so the dim cannot outlive its window.
@@ -1016,6 +1048,13 @@ class Entry : XposedModule() {
                             }
                         }
                         if (mode == 2) {
+                            if (task.taskId in windows.supersededIds) {
+                                (change.call("getLeash") as? SurfaceControl)?.takeIf { it.isValid }?.let { leash ->
+                                    startTx.setVisibility(leash, false).setAlpha(leash, 0f)
+                                    finishTx.setVisibility(leash, false).setAlpha(leash, 0f)
+                                }
+                                continue
+                            }
                             val floating = windows.tasks[task.taskId]
                             if (floating != null && !floating.exiting && !floating.closing && !floating.shellFullscreen) {
                                 floating.closing = true
@@ -1480,8 +1519,9 @@ class Entry : XposedModule() {
             }
             val origin = chain.getArg(1)
             if (origin != null && origin.field("packageName") == target.field("packageName")) {
+                val originTask = origin.call("getTask")
                 if (origin.call("fillsParent") == false) {
-                    val base = origin.call("getTask")?.call("getBaseIntent") as? Intent
+                    val base = originTask?.call("getBaseIntent") as? Intent
                     // Share relays can forward the launch flags we added to isolate
                     // the panel. Only the first launch should create a task.
                     if (
@@ -1493,6 +1533,36 @@ class Entry : XposedModule() {
                             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
                         )
                         intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    }
+                } else if (
+                    originTask?.call("getWindowingMode") == FREEFORM &&
+                        intent.action == Intent.ACTION_MAIN &&
+                        intent.hasCategory(Intent.CATEGORY_LAUNCHER) &&
+                        chain.getArg(6) == null &&
+                        chain.getArg(7) == null &&
+                        target.call("isActivityTypeStandardOrUndefined") == true &&
+                        target.call("isNoDisplay") != true &&
+                        intent.flags and Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT == 0 &&
+                        prefs.getBoolean("enabled", true)
+                ) {
+                    // Apps with a trampoline launcher (e.g. WPS PreStartActivity -> HomeRootActivity)
+                    // open a second freeform task; inherit the launcher task bounds so the new task
+                    // doesn't flash at WM's default portrait size before SystemUI repositions it.
+                    val originBounds = originTask.call("getBounds") as? Rect
+                    val options = launchOptions ?: ActivityOptions.makeBasic()
+                    if (
+                        originBounds != null && !originBounds.isEmpty &&
+                            (options.launchBounds == null || options.launchBounds!!.isEmpty) &&
+                            options.call("getLaunchWindowingMode") == 0 &&
+                            options.launchDisplayId <= 0 &&
+                            options.call("getLaunchRootTask") == null &&
+                            options.call("getLaunchTaskId") == -1
+                    ) {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                        options.launchBounds = Rect(originBounds)
+                        val args = chain.args.toTypedArray()
+                        args[5] = options
+                        return@intercept chain.proceed(args)
                     }
                 }
                 return@intercept chain.proceed()
