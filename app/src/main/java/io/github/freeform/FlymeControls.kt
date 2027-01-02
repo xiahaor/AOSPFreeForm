@@ -131,7 +131,7 @@ class FlymeControls(private val host: Windows) {
                 val cx = t.controlX(b, dp(14))
                 add(t, Part.RESIZE, RectF(cx - dp(14), cy - dp(24), cx + dp(14), cy + dp(24)))
             } else for (cx in listOf(b.left, b.right)) {
-                add(t, Part.RESIZE, RectF(cx - dp(24), b.bottom, cx + dp(24), b.bottom + dp(28)))
+                add(t, Part.RESIZE, RectF(cx - dp(32), b.bottom - dp(12), cx + dp(32), b.bottom + dp(38)))
             }
             add(t, Part.BAR, t.bar(b))
         }
@@ -176,6 +176,22 @@ class FlymeControls(private val host: Windows) {
                 val rx = if (host.wideScreen) thick else half
                 val ry = if (host.wideScreen) half else thick
                 c.drawRoundRect(x - rx, y - ry, x + rx, y + ry, thick, thick, pen)
+                if (!host.wideScreen && t.flymeExitBar == null && t.mode == Mode.NORMAL && !t.expanding) {
+                    val pad = dp(5)
+                    val cr = (t.radius.coerceAtLeast(dp(12)) + pad).coerceAtMost(barFrame.width() * .25f)
+                    pen.style = Paint.Style.STROKE
+                    pen.strokeWidth = host.density * 2.5f
+                    pen.strokeCap = Paint.Cap.ROUND
+                    pen.alpha = (a * .75f).toInt()
+                    val rightArc = RectF(barFrame.right + pad - cr * 2, barFrame.bottom + pad - cr * 2,
+                        barFrame.right + pad, barFrame.bottom + pad)
+                    val leftArc = RectF(barFrame.left - pad, barFrame.bottom + pad - cr * 2,
+                        barFrame.left - pad + cr * 2, barFrame.bottom + pad)
+                    c.drawArc(rightArc, 15f, 60f, false, pen)
+                    c.drawArc(leftArc, 105f, 60f, false, pen)
+                    pen.style = Paint.Style.FILL
+                    pen.alpha = a
+                }
                 if (target?.part == Part.RESIZE && target?.task === t && dragging) {
                     pen.alpha = 255
                     pen.textAlign = Paint.Align.CENTER

@@ -263,7 +263,7 @@ class Sidebar(private val host: Windows) {
         align(stroke)
         stroke.translationX = dp(if (right) 22 else 5).toFloat()
         val lp = host.layout("Sidebar", dp(30), dp(105))
-        if (viewport != null) lp.type = NAVIGATION_PANEL
+        lp.type = NAVIGATION_PANEL
         positionHandle(lp)
         var x = 0f
         var y = 0f

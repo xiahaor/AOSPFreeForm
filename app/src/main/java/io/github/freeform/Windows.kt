@@ -27,6 +27,7 @@ data class Launch(
 class Relay(val component: ComponentName, val caption: TaskCaption)
 
 internal const val NAVIGATION_PANEL = 2024 // TYPE_NAVIGATION_BAR_PANEL
+internal const val TASK_REMOVED = "$PACKAGE.TASK_REMOVED"
 
 class Windows(val app: Application, private val prefs: SharedPreferences, loader: ClassLoader) {
     val main = Handler(Looper.getMainLooper())
@@ -63,6 +64,72 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     val iconLaunches = ConcurrentHashMap.newKeySet<Int>()
     val transforms = ConcurrentHashMap<Int, Transform>()
+    internal val dirtyCorners = ConcurrentHashMap.newKeySet<Int>()
+    internal val vanishedPinning = ConcurrentHashMap<Int, Long>()
+    internal val recentQuickstep = ConcurrentHashMap<Int, Long>()
+    internal val pendingCloseResets = ConcurrentHashMap<Int, Pair<SurfaceControl, Runnable>>()
+    internal val recentlyExited = ConcurrentHashMap<Int, Long>()
+    private val recentFullscreen = ConcurrentHashMap<Int, VanishedFullscreen>()
+    internal val vanishedAnimating = ConcurrentHashMap.newKeySet<Int>()
+    internal val activeVanished = ConcurrentHashMap<IBinder, () -> Unit>()
+    internal val pendingOpenTransitions = ConcurrentHashMap<Int, Long>()
+
+    internal fun hasPendingOpen(id: Int): Boolean {
+        val time = pendingOpenTransitions[id] ?: return false
+        if (SystemClock.uptimeMillis() - time > 500L) {
+            pendingOpenTransitions.remove(id, time)
+            return false
+        }
+        return true
+    }
+
+    internal fun cancelPendingCloseReset(id: Int) {
+        pendingCloseResets.remove(id)?.let { (sc, runnable) ->
+            main.removeCallbacks(runnable)
+            sc.release()
+        }
+    }
+
+    internal fun resetVanishedLeash(id: Int, sc: SurfaceControl?) {
+        if (sc == null) return
+        if (sc.isValid && id !in tasks && id !in vanishedAnimating) {
+            SurfaceControl.Transaction().use {
+                it.setLayer(sc, 0)
+                    .setScale(sc, 1f, 1f)
+                    .setAlpha(sc, 1f)
+                    .setCrop(sc, null)
+                    .setPosition(sc, 0f, 0f)
+                it.call("setCornerRadius", sc, 0f)
+                it.call("setShadowRadius", sc, 0f)
+                it.apply()
+            }
+            dirtyCorners.remove(id)
+        }
+        sc.release()
+    }
+
+    internal fun hasRecentFullscreen(id: Int, token: Any): Boolean {
+        val entry = recentFullscreen[id] ?: return false
+        if (entry.token != token || SystemClock.uptimeMillis() - entry.time > 350L) {
+            if (recentFullscreen.remove(id, entry)) {
+                vanishedAnimating.remove(id)
+                resetVanishedLeash(id, entry.leash)
+            }
+            return false
+        }
+        return true
+    }
+
+    internal fun takeRecentFullscreen(id: Int, token: Any): VanishedFullscreen? {
+        val entry = recentFullscreen[id] ?: return null
+        if (!recentFullscreen.remove(id, entry)) return null
+        if (entry.token == token && SystemClock.uptimeMillis() - entry.time <= 350L) {
+            return entry
+        }
+        vanishedAnimating.remove(id)
+        resetVanishedLeash(id, entry.leash)
+        return null
+    }
     val notifications = Notifications(this)
     val sidebar = Sidebar(this)
     var catalog = LauncherCatalog(this)
@@ -314,6 +381,15 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
     }
 
+    private val taskRemoved =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (sentFromPackage != "android") return
+                val id = intent.getIntExtra("task", -1)
+                if (id >= 0) removed(id)
+            }
+        }
+
     private val events =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -447,6 +523,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             addDataScheme("package")
         }, Context.RECEIVER_NOT_EXPORTED)
         app.registerReceiver(
+            taskRemoved,
+            IntentFilter(TASK_REMOVED),
+            "android.permission.STATUS_BAR_SERVICE",
+            null,
+            Context.RECEIVER_EXPORTED,
+        )
+        app.registerReceiver(
             events,
             IntentFilter().apply {
                 addAction(REQUEST_TASK_STATE)
@@ -479,7 +562,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         app.unregisterReceiver(external)
         app.unregisterReceiver(packages)
         app.unregisterReceiver(launcherChanges)
+        app.unregisterReceiver(taskRemoved)
         app.unregisterReceiver(events)
+        pendingCloseResets.keys.toList().forEach(::cancelPendingCloseReset)
         main.removeCallbacksAndMessages(null)
         notifications.detach()
         split.clear()
@@ -511,6 +596,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
         existing?.dispose()
         val mini = pendingMini.remove(id) == info.tokenHandle
+        vanishedPinning.remove(id)
+        recentlyExited.remove(id)
+        dirtyCorners.add(id)
         val task = FloatingTask(this, info, leash)
         tasks[id] = task
         if (iconLaunch(info)) iconLaunches.add(id)
@@ -528,15 +616,75 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         Log.i(TAG, "task $id appeared ${task.mode} ${task.box}")
     }
 
+    fun removed(id: Int) {
+        val task = tasks[id] ?: return
+        task.dismissRemoved()
+    }
+
     fun vanish(info: RunningTaskInfo) {
         val task = tasks[info.taskId] ?: return
         if (task.token != info.tokenHandle) return
         // A CHANGE leaves the freeform listener before its animation can start.
         if (task.shellFullscreen) return
-        task.dispose()
         // A launcher can move the existing task to fullscreen before Shell sees the reopen.
+        // Snapshot its last freeform transform so RemoteTransitionHandler can animate it smoothly.
         val live =
             recentTasks().firstOrNull { it.taskId == task.id && it.tokenHandle == task.token }
+        if (live != null && live.mode == 1 && !task.exiting && (task.isPinning || task.mode == Mode.PINNED)) {
+            val now = SystemClock.uptimeMillis()
+            vanishedPinning[task.id] = now
+            val hiddenLeash = task.leash.takeIf { it.isValid }?.copyForTask()
+            main.postDelayed(
+                {
+                    if (vanishedPinning.remove(task.id, now)) {
+                        resetVanishedLeash(task.id, hiddenLeash)
+                    } else {
+                        hiddenLeash?.release()
+                    }
+                },
+                3000L,
+            )
+        } else if (live != null && live.mode == 1 && !task.exiting && task.visible &&
+            task.id !in vanishedAnimating &&
+            hasPendingOpen(task.id)
+        ) {
+            transforms[task.id]?.takeIf { it.visible && it.alpha > 0.01f }?.let { source ->
+                val move = when {
+                    !config.flyme -> null
+                    task.mode == Mode.MINI -> FlymeMove.MINI_FULLSCREEN
+                    else -> FlymeMove.FULLSCREEN
+                }
+                val status = (task.info.field("requestedVisibleTypes") as Int) and WindowInsets.Type.statusBars() != 0
+                val insets = if (task.landscape || !status) Insets.NONE else fullscreenInsets
+                val above = if (move == null) source.crop.captionHeight(density) * 26 / 42 else 0
+                val reveal = Insets.of(insets.left, (insets.top - above).coerceAtLeast(0), 0, 0)
+                val savedTime = SystemClock.uptimeMillis()
+                recentFullscreen.put(
+                    task.id,
+                    VanishedFullscreen(
+                        source = source,
+                        token = task.token,
+                        insets = reveal,
+                        move = move,
+                        time = savedTime,
+                        leash = task.leash.takeIf { it.isValid }?.copyForTask(),
+                    ),
+                )?.leash?.release()
+                vanishedAnimating.add(task.id)
+                main.postDelayed(
+                    {
+                        val stale = recentFullscreen[task.id]
+                        if (stale != null && stale.time == savedTime && recentFullscreen.remove(task.id, stale)) {
+                            vanishedAnimating.remove(task.id)
+                            resetVanishedLeash(task.id, stale.leash)
+                        }
+                    },
+                    350L,
+                )
+            }
+        }
+        task.dispose(restoreSurface = task.id !in vanishedAnimating)
+        recents.vanished(info.taskId)
         if (live != null && live.mode != FREEFORM) {
             change(task.token) {
                 focus(true)
@@ -619,6 +767,34 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
         )
+    val displayRadius: Float
+        get() {
+            val insets = metrics.windowInsets
+            return maxOf(
+                insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
+            ).toFloat()
+        }
+
+    // Match floating/mini window corners proportionally to the physical screen corners
+    // when the display is rounded; fall back to upstream dp(12)/dp(18) on square screens.
+    fun windowRadius(width: Float, small: Boolean = false): Float {
+        val base = dp(if (small) 12 else 18).toFloat()
+        val display = displayRadius
+        if (display <= 0f) return base
+        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
+        return (display * (width / short)).coerceIn(base, display)
+    }
+
+    fun flymeCornerRadius(frame: RectF): Float {
+        val fallback = min(frame.width(), frame.height()) / 16f
+        val display = displayRadius
+        if (display <= 0f) return fallback
+        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
+        return (display * (min(frame.width(), frame.height()) / short)).coerceIn(fallback, display)
+    }
     val flymeNavigationInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
 

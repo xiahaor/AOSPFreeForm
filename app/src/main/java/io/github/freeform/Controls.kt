@@ -19,6 +19,7 @@ private data class Target(val task: FloatingTask, val hit: Hit, val rect: RectF)
 
 class Controls(val host: Windows) : View(host.app) {
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val clipPath = Path()
     private val targets = mutableListOf<Target>()
     private val region = Region()
     private var touched: Target? = null
@@ -135,10 +136,11 @@ class Controls(val host: Windows) : View(host.app) {
         changed()
     }
 
-    // A drag already owns this pointer stream. Relayout for the final hit
-    // region on release, not on every sample of the same drag.
+    // Avoid requestLayout and hit-region IPC while a drag owns the pointer stream;
+    // during post-release settle springs keep targets/region synced so grabbing
+    // another mini-window never hits the previous window's stale rect.
     fun frameChanged(task: FloatingTask) {
-        if (host.config.flyme && (task.moving || (task.animatingExit && !flyme.hasTargets(task)))) {
+        if (task.moving || (host.config.flyme && task.animatingExit && !flyme.hasTargets(task))) {
             updateFrameRate()
             invalidate()
         } else changed()
@@ -285,22 +287,29 @@ class Controls(val host: Windows) : View(host.app) {
             r.inset(dp(24) * (1 - highlight), dp(36) * (1 - highlight))
             ink.color = 0x4dc4c4c4
             ink.alpha = (77 * highlight).toInt()
-            c.drawRoundRect(r, dp(32), dp(32), ink)
+            val previewRadius = host.displayRadius.takeIf { it > 0f } ?: dp(32)
+            c.drawRoundRect(r, previewRadius, previewRadius, ink)
             ink.style = Paint.Style.STROKE
             ink.strokeWidth = 5f
             ink.alpha = (204 * highlight).toInt()
-            c.drawRoundRect(r, dp(32), dp(32), ink)
+            c.drawRoundRect(r, previewRadius, previewRadius, ink)
             ink.style = Paint.Style.FILL
             c.restore()
         }
         val frontToBack = host.tasks.values.toList().asReversed()
         for (t in frontToBack) {
-            if (!t.visible && t.mode != Mode.PINNED && !t.exiting && t.cover == 0f) continue
+            if (t.closing || (!t.visible && t.mode != Mode.PINNED && !t.exiting && t.cover == 0f)) continue
             val b = t.visual
             c.save()
             for (other in frontToBack) {
                 if (other === t) break
-                if (other.visible || other.mode == Mode.PINNED) c.clipOutRect(other.visual)
+                if (other.visible || other.mode == Mode.PINNED) {
+                    val ob = other.visual
+                    val or = other.radius.coerceIn(0f, min(ob.width(), ob.height()) / 2f)
+                    clipPath.rewind()
+                    clipPath.addRoundRect(ob, or, or, Path.Direction.CW)
+                    c.clipOutPath(clipPath)
+                }
             }
             t.snapshot?.let {
                 c.save()
@@ -322,7 +331,9 @@ class Controls(val host: Windows) : View(host.app) {
                 ink.style = Paint.Style.STROKE
                 ink.strokeWidth = dp(7)
                 val outer = RectF(b).apply { inset(-dp(3), -dp(3)) }
-                c.drawRoundRect(outer, dp(16), dp(16), ink)
+                val outerRadius =
+                    (t.radius + dp(3)).coerceIn(0f, min(outer.width(), outer.height()) / 2f)
+                c.drawRoundRect(outer, outerRadius, outerRadius, ink)
                 ink.style = Paint.Style.FILL
             }
             if (t.notificationOpening && t.cover > .01f) {
@@ -363,8 +374,9 @@ class Controls(val host: Windows) : View(host.app) {
                 ink.strokeCap = Paint.Cap.ROUND
                 ink.strokeWidth = dp(5) + dp(1) * t.hold
                 ink.setShadowLayer(dp(3), 0f, dp(1), 0x66000000)
-                val radius = dp(20) + dp(3) * t.hold
-                val offset = dp(17) - dp(5) * t.hold / 2
+                val cornerR = max(dp(20), t.radius + dp(2))
+                val radius = cornerR + dp(3) * t.hold
+                val offset = (cornerR - dp(3)) - dp(5) * t.hold / 2
                 val x = if (t.cornerRight) b.right - offset else b.left + offset
                 val cy = b.bottom - offset
                 c.drawArc(

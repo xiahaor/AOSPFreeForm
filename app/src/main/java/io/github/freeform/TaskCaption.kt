@@ -32,7 +32,11 @@ class TaskCaption(private val task: FloatingTask) {
     // Finish Shell's reparent immediately. Only the task-local color layer
     // fades, so the new page always draws with the task's final transform.
     fun coverShare(t: Transaction) {
-        backdrop?.let { t.setLayer(it, 999_999) }
+        task.host.transforms[task.id]?.applyTo(t)
+        backdrop?.let { layer ->
+            val crop = last?.crop ?: Rect(0, 0, task.logical.width(), task.logical.height())
+            t.setCrop(layer, crop).setAlpha(layer, backdropAlpha).setLayer(layer, 999_999)
+        }
     }
 
     fun revealShare() {
@@ -58,9 +62,14 @@ class TaskCaption(private val task: FloatingTask) {
         backdrop = layer
         val night = task.host.app.resources.configuration.isNightModeActive
         val color = if (night) .15f else .96f
+        val crop = last?.crop ?: Rect(0, 0, task.logical.width(), task.logical.height())
         Transaction().use {
             it.call("setColor", layer, floatArrayOf(color, color, color))
-            it.setLayer(layer, -1).setVisibility(layer, true).apply()
+            it.setCrop(layer, crop)
+                .setAlpha(layer, backdropAlpha)
+                .setLayer(layer, -1)
+                .setVisibility(layer, true)
+                .apply()
         }
     }
 

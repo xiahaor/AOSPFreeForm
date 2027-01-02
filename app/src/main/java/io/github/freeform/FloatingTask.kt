@@ -30,8 +30,9 @@ data class Transform(
     val radius: Float,
     val alpha: Float,
     val visible: Boolean,
+    val maxCornerRadius: Float = Float.MAX_VALUE,
 ) {
-    val localRadius get() = radius * 2 / (sx + sy)
+    val localRadius get() = (radius * 2 / (sx + sy)).coerceIn(0f, maxCornerRadius)
 
     fun applyTo(t: SurfaceControl.Transaction) {
         if (!sc.isValid) return
@@ -41,8 +42,8 @@ data class Transform(
             .setLayer(sc, layer)
             .setAlpha(sc, alpha)
             .setVisibility(sc, visible)
-        t.call("setCornerRadius", sc, localRadius)
-        t.call("setShadowRadius", sc, shadow)
+        t.call("setCornerRadius", sc, if (visible) localRadius else 0f)
+        t.call("setShadowRadius", sc, if (visible) shadow else 0f)
     }
 }
 
@@ -161,7 +162,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     internal var shellFullscreen = false
         private set
 
-    var exiting = false
+    @Volatile var exiting = false
+    @Volatile internal var closing = false
     private var removing = false
     var moving = false
     var alpha = 1f
@@ -240,6 +242,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private var lastDirection: Int? = null
 
     private var pinningNow = false
+    internal val isPinning get() = pinningNow
     private var miniSnap: FlymePinSnap? = null
     internal val pullingMini
         get() = mode == Mode.MINI && pinningNow && moving
@@ -419,7 +422,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             } else if (source?.origin == Origin.FULL) {
                 box.set(source.rect)
                 fullFrame = 1f
-                radius = 0f
+                radius = host.displayRadius
                 decorAlpha = 0f
                 animate(target, 684, .95f, .32f, previous = source.frame, linkage = true)
             } else if (host.config.flyme && !mini && source?.icon == true) {
@@ -512,6 +515,19 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             clamp(normal)
         } else updateHyperBounds(rotated)
         configure()
+        if (rotated && mode == Mode.MINI) {
+            val target = destination()
+            val start = RectF(target).apply {
+                inset(width() * .07f, height() * .07f)
+            }
+            box.set(start)
+            alpha = 0f
+            border = 0f
+            radius = host.windowRadius(target.width(), true)
+            render()
+            animate(target, 280, .92f, .28f)
+            return
+        }
         animate(destination(), 453, pinning = mode == Mode.PINNED)
     }
 
@@ -620,8 +636,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         render()
     }
 
-    // Flyme 1200 px capture: ~60 px on the 960 px client, ~21 px on the 336 px mini.
-    private fun flymeRadius(frame: RectF) = min(frame.width(), frame.height()) / 16f
+    // Match physical screen corners proportionally in Flyme mode too; fall back
+    // to Flyme's original min(w, h) / 16f on square displays.
+    private fun flymeRadius(frame: RectF) = host.flymeCornerRadius(frame)
 
     private fun stableStyle() {
         border = if (mode == Mode.MINI && !host.config.flyme) 1f else 0f
@@ -629,7 +646,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         radius = if (host.config.flyme) {
             if (mode == Mode.PINNED) dp(9).toFloat()
             else flymeRadius(box)
-        } else dp(if (mode == Mode.MINI) 12 else 18).toFloat()
+        } else host.windowRadius(box.width(), mode == Mode.MINI)
         decorAlpha = if (mode == Mode.NORMAL) 1f else 0f
         barFraction = if (landscape) .21f else .32f
     }
@@ -672,6 +689,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         // outside the display. Only the handler uses the small on-screen box.
         val parked = flymeParkedMini
         val frame = if (parked) minimizedMini else visual
+        if (moving && !host.config.flyme && mode != Mode.PINNED) {
+            radius = host.windowRadius(frame.width(), mode == Mode.MINI)
+        }
         if (moving && host.config.flyme && mode != Mode.PINNED) {
             radius = flymeRadius(frame)
             if (mode == Mode.NORMAL && !flymeBarActive) {
@@ -719,6 +739,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 if (parked) flymeRadius(frame) else radius,
                 if (parked) 0f else alpha,
                 visible || exiting,
+                maxCornerRadius = host.displayRadius.takeIf { it > 0f } ?: host.dp(56).toFloat(),
             )
         host.transforms[id] = t
         val transaction = SurfaceControl.Transaction()
@@ -738,10 +759,24 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     private fun submit(transaction: SurfaceControl.Transaction, highRate: Boolean) {
-        // Keep the control bar and the edge handler on the same frame as the task.
-        val syncDecor = host.config.flyme && (decorAlpha > 0f || flymeHandle != null) ||
-            snapshot != null || notificationOpening || host.recents.reveal(id) != 1f
-        if (!syncDecor || host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) != true) {
+        // Sync with Controls' draw when an overlay drawn on Controls (border, cover,
+        // corner hint, snapshot, notification card, or recents fade) shares this frame.
+        // Otherwise apply immediately so transitions don't lag behind Shell's apply().
+        val syncDecor =
+            !(mode == Mode.PINNED && !moving) &&
+                ((host.config.flyme && (decorAlpha > 0f || flymeHandle != null)) ||
+                    border > .01f ||
+                    cover > .01f ||
+                    corner > .01f ||
+                    snapshot != null ||
+                    notificationOpening ||
+                    host.recents.reveal(id) != 1f)
+        val synced =
+            syncDecor &&
+                host.decor.isAttachedToWindow &&
+                host.decor.visibility == android.view.View.VISIBLE &&
+                host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) == true
+        if (!synced) {
             if (highRate) transaction.matchAnimationFrame()
             transaction.use { it.apply() }
         }
@@ -799,6 +834,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val initialFull = fullFrame
         val beginAlpha = if (cover == 1f && !pinning) 0f else alpha
         cancel()
+        // cancel() resets alpha to 1f; restore beginAlpha immediately so a render()
+        // or Relay transition running before ValueAnimator's first frame cannot flash.
+        alpha = beginAlpha
         shellFinish = transitionFinish
         opening = launch
         notificationOpening = notification
@@ -897,12 +935,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     (if (slideOut || slideIn) destinationRadius else mix(initialRadius, destinationRadius, progress))
                         .coerceIn(0f, min(box.width(), box.height()) / 2)
                 }
-                else if (notification) mix(initialRadius, dp(18).toFloat(), size)
-                else if (launch) dp(if (host.config.flyme) 20 else 18) * min(box.width() / to.width(), box.height() / to.height())
+                else if (notification) mix(initialRadius, host.windowRadius(to.width()), size)
+                else if (launch) host.windowRadius(to.width()) * min(box.width() / to.width(), box.height() / to.height())
                 else
                     mix(
                         initialRadius,
-                        if (exiting) 0f else dp(if (host.config.flyme) 20 else if (small) 12 else 18).toFloat(),
+                        if (exiting) 0f else host.windowRadius(to.width(), small),
                         size,
                     )
             barFraction = mix(initialBar, if (landscape) .21f else .32f, size)
@@ -1203,20 +1241,29 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private fun pinTarget(center: Float): RectF {
         val target = bubbleBox(right, center)
         val edge = host.sidebar.handleRect
-        if (!host.config.flyme && host.dockRight == right && RectF.intersects(target, edge)) {
-            val top =
-                if (edge.bottom + dp(70) < host.safe.bottom) edge.bottom + dp(6)
-                else edge.top - dp(70)
-            target.offsetTo(target.left, top)
-        }
-        val others = host.tasks.values.filter {
-            it !== this && it.right == right && (it.mode == Mode.PINNED || host.config.flyme && it.pinningNow)
-        }.map { if (it.pinningNow && host.config.flyme) it.settleTarget else it.box }
-        for (i in 1..others.size) {
-            if (others.none { RectF.intersects(it, target) }) break
-            target.offset(0f, target.height() + dp(6))
-            if (target.bottom > host.safe.bottom)
-                target.offsetTo(target.left, host.safe.top.toFloat())
+        val avoidHandle = !host.config.flyme && host.dockRight == right && !edge.isEmpty
+        val gap = dp(6).toFloat()
+        val others =
+            host.tasks.values
+                .filter { it !== this && (it.mode == Mode.PINNED || it.pinningNow) && it.right == right }
+                .map { RectF(it.settleTarget.takeUnless { r -> r.isEmpty } ?: it.box) }
+        val blockers = if (avoidHandle) others + edge else others
+        val startTop = target.top
+        var wrapped = false
+        for (i in 0..blockers.size + 1) {
+            val hitBottom =
+                blockers.filter { RectF.intersects(it, target) }.maxOfOrNull { it.bottom } ?: break
+            var nextTop = hitBottom + gap
+            if (nextTop + target.height() > host.safe.bottom) {
+                if (!wrapped) {
+                    wrapped = true
+                    nextTop = host.safe.top.toFloat()
+                } else {
+                    target.offsetTo(target.left, startTop)
+                    break
+                }
+            }
+            target.offsetTo(target.left, nextTop)
         }
         if (host.config.flyme) handleAnchor = target.centerY() / host.screen.height()
         return target
@@ -1232,6 +1279,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         else change(token) {
             top(false)
             order(false)
+            focus(true)
         }
     }
 
@@ -1293,18 +1341,35 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         animate(end, 300, .95f, .34f, fade = true, transitionFinish = done)
     }
 
-    internal fun expandFromShell(animation: FullscreenTransition, done: () -> Unit) {
-        if (host.tasks[id] !== this) return done()
+    internal fun finishPreemptedFullscreen() {
+        if (host.tasks[id] !== this) return
+        shellFinish = null
+        dispose(restoreSurface = false)
+    }
+
+    internal fun expandFromShell(
+        animation: FullscreenTransition,
+        isPreempted: () -> Boolean = { false },
+        done: () -> Unit,
+    ) {
+        if (isPreempted() || host.tasks[id] !== this) return done()
         shellFinish = done
         val move = animation.move
-        val initialDecor = decorAlpha
-        val initialBorder = border
+        val initialDecor = if (animation.rotating) 0f else decorAlpha
+        val initialBorder = if (animation.rotating) 0f else border
+        if (animation.rotating) {
+            border = 0f
+            decorAlpha = 0f
+            host.decor.invalidate()
+        }
         settleTarget.set(animation.target)
         motion.play(move?.millis ?: 620, ::dispose) { s, end ->
+            if (isPreempted()) return@play
             val size = if (end) 1f else move?.scale(s) ?: spring(s, .95f, .38f).coerceAtMost(1f)
             // Flyme finishes translation and radius together, at 250 ms for MINI.
             val position = if (end) 1f else move?.radiusProgress(s, size) ?: spring(s, .85f, .55f)
-            val frame = animation.frame(box, size, position)
+            val transaction = SurfaceControl.Transaction()
+            val frame = animation.applyFrame(transaction, box, size, position)
             radius = frame.radius
             if (move == null) {
                 border = initialBorder * (1f - size)
@@ -1312,8 +1377,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             } else {
                 fadeFlymeBar(initialDecor, s, end)
             }
-            val transaction = SurfaceControl.Transaction()
-            frame.applyTo(transaction)
             submit(transaction, move != null)
         }
     }
@@ -1352,18 +1415,26 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 return@finish
             }
             host.transforms.remove(id)
-            if (close && host.config.flyme && host.tasks.values.any { it.dimsBackground }) {
-                // Restoring alpha and scale before WM reorders the task exposes a
-                // fullscreen frame behind the next window. Commit both together.
+            if (close && split == null) {
+                // Keep the closing surface hidden while WM reorders it to back; calling
+                // resetSurface(alpha=1, visible=true) inside commitWithFrame can still
+                // land before WM finishes reordering and flash the raw task at (0, 0).
                 val outgoing = leash.copyForTask()
                 reset().commitWithFrame { frame ->
                     frame.use {
-                        resetSurface(it, outgoing)
+                        it.setLayer(outgoing, 0)
+                            .setScale(outgoing, 1f, 1f)
+                            .setCrop(outgoing, null)
+                            .setPosition(outgoing, 0f, 0f)
+                            .setVisibility(outgoing, false)
+                            .setAlpha(outgoing, 0f)
+                        it.call("setCornerRadius", outgoing, 0f)
+                        it.call("setShadowRadius", outgoing, 0f)
                         it.apply()
                     }
                     outgoing.release()
                 }
-                dispose(restoreSurface = false)
+                dispose(restoreSurface = true)
                 return@finish
             }
             if (split != null) host.split.enter(info, split, target, reset()) else reset().commit()
@@ -1471,21 +1542,117 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (mode == Mode.PINNED) t.setVisibility(surface, true)
     }
 
+    fun dismissRemoved() {
+        closing = true
+        if (exiting || shellFullscreen) return
+        exiting = true
+        removing = true
+        if (leash.isValid) SurfaceControl.Transaction().use {
+            it.setVisibility(leash, false).setAlpha(leash, 0f).apply()
+        }
+        dispose()
+    }
+
     fun dispose(restoreSurface: Boolean = true) {
         miniMinimized = false
         host.relays.remove(id)
         host.iconLaunches.remove(id)
-        val shellOwnsLeash = shellFullscreen && shellFinish != null
+        val shellOwnsLeash =
+            (shellFullscreen && shellFinish != null) || id in host.vanishedAnimating
         cancel()
         clearHint()
         host.transforms.remove(id)
         host.tasks.remove(id)
         host.recents.sync()
-        if (restoreSurface && leash.isValid && !shellOwnsLeash && !removing && !(temporary && exiting && !expanding))
+        val delayedCloseReset = exiting && !expanding && !removing && !temporary
+        if (exiting && !expanding && !removing) {
+            val now = SystemClock.uptimeMillis()
+            host.recentlyExited[id] = now
+            host.main.postDelayed({ host.recentlyExited.remove(id, now) }, 1000L)
+        }
+        if (restoreSurface && leash.isValid && !shellOwnsLeash && !removing && !(temporary && exiting && !expanding)) {
+            if (delayedCloseReset) {
+                // Reset geometry immediately while keeping the surface hidden so a rapid
+                // relaunch never inherits a stale freeform scale/crop or flashes fullscreen.
+                val closingLeash = leash
+                SurfaceControl.Transaction().use {
+                    it.setLayer(closingLeash, 0)
+                        .setScale(closingLeash, 1f, 1f)
+                        .setCrop(closingLeash, null)
+                        .setPosition(closingLeash, 0f, 0f)
+                        .setVisibility(closingLeash, false)
+                        .setAlpha(closingLeash, 0f)
+                    it.call("setCornerRadius", closingLeash, 0f)
+                    it.call("setShadowRadius", closingLeash, 0f)
+                    it.apply()
+                }
+                host.cancelPendingCloseReset(id)
+                lateinit var taskReset: Runnable
+                taskReset = Runnable {
+                    val entry = host.pendingCloseResets[id]
+                    if (entry != null && entry.second === taskReset &&
+                        host.pendingCloseResets.remove(id, entry)
+                    ) {
+                        if (closingLeash.isValid &&
+                            id !in host.tasks &&
+                            !host.recentQuickstep.containsKey(id)
+                        ) {
+                            SurfaceControl.Transaction().use {
+                                resetSurface(it, closingLeash)
+                                it.apply()
+                            }
+                        }
+                        closingLeash.release()
+                    }
+                }
+                host.pendingCloseResets[id] = closingLeash to taskReset
+                host.main.postDelayed(taskReset, 150L)
+                host.decor.forget(this)
+                return
+            }
+            if (host.vanishedPinning.containsKey(id)) {
+                // Keep the task leash hidden while WM prepares the fullscreen relaunch transition
+                // so the raw freeform surface never flashes at (0, 0) before QuickstepLaunch starts.
+                SurfaceControl.Transaction().use {
+                    it.setVisibility(leash, false)
+                        .setAlpha(leash, 0f)
+                        .setLayer(leash, 0)
+                        .setScale(leash, 1f, 1f)
+                        .setCrop(leash, null)
+                        .setPosition(leash, 0f, 0f)
+                    it.call("setCornerRadius", leash, 0f)
+                    it.call("setShadowRadius", leash, 0f)
+                    it.apply()
+                }
+                leash.release()
+                host.decor.forget(this)
+                return
+            }
             SurfaceControl.Transaction().use {
                 resetSurface(it, leash)
                 it.apply()
             }
+            // Keep id in host.dirtyCorners until FreeformTaskTransitionObserver
+            // clears cornerRadius/shadowRadius on the next fullscreen transition.
+            val resetLeash = leash.copyForTask()
+            host.main.postDelayed(
+                {
+                    if (resetLeash.isValid &&
+                        id !in host.tasks &&
+                        id !in host.vanishedAnimating &&
+                        !host.vanishedPinning.containsKey(id) &&
+                        !host.recentQuickstep.containsKey(id)
+                    ) {
+                        SurfaceControl.Transaction().use {
+                            resetSurface(it, resetLeash)
+                            it.apply()
+                        }
+                    }
+                    resetLeash.release()
+                },
+                64L,
+            )
+        }
         leash.release()
         host.decor.forget(this)
     }
@@ -1557,11 +1724,5 @@ fun Windows.miniDestination(
         if (y < other.bottom && y + h > other.top) y = other.bottom + gap
     }
     if (y > maxTop) y = requested
-    val edge = sidebar.handleRect
-    if (onRight == dockRight && y < edge.bottom && y + h > edge.top) {
-        y =
-            if (edge.bottom + dp(10) <= maxTop) edge.bottom + dp(10)
-            else max(a.top.toFloat(), edge.top - h - dp(10))
-    }
     return RectF(x, y, x + w, y + h)
 }

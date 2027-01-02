@@ -324,14 +324,25 @@ private class OverviewGesture(private val host: Quickstep) {
     private var anchor = 0f
     private var downX = 0f
     private var downY = 0f
+    private var displayW = 0f
+    private var displayH = 0f
+    private var displayRotation = Surface.ROTATION_0
     private var simulator: Any? = null
     private val live = RectF()
     private val box = RectF()
     private val mini = RectF()
     private val matrix = Matrix()
     private val crop = Rect()
+    private val cropRectF = RectF()
+    private val mapped = RectF()
+    private val matrixValues = FloatArray(9)
+    private val lastOutline = RectF()
+    private var lastOutlineRadius = -1f
     private var radius = 0f
     private var progress = 0f
+    private var displayProgress = 0f
+    private var progressVelocity = 0f
+    private var lastFrameNs = 0L
     private var flymeSwipe = false
     private var split = false
     private var covered = false
@@ -359,39 +370,163 @@ private class OverviewGesture(private val host: Quickstep) {
         if (live.isEmpty) return
         matrix.set(owner.call("getCurrentMatrix") as Matrix)
         radius = matrix.mapRadius(owner.call("getCurrentCornerRadius") as Float)
-        val p = progress
-        if (p == 0f || mini.isEmpty) {
+        val ready = split || !mini.isEmpty
+        if (!ready || (progress == 0f && displayProgress <= 0.005f)) {
+            displayProgress = 0f
+            progressVelocity = 0f
+            lastFrameNs = 0L
             box.set(live)
             (owner.call("getCurrentCropRect") as RectF).roundOut(crop)
             return
         }
+        val now = System.nanoTime()
+        var dt =
+            if (lastFrameNs == 0L) 0f
+            else ((now - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+        lastFrameNs = now
+        val omega = (2.0 * kotlin.math.PI / 0.14).toFloat()
+        val stiffness = omega * omega
+        val damping = 2f * 0.92f * omega
+        while (dt > 0f) {
+            val h = minOf(dt, 0.004f)
+            progressVelocity += h * (stiffness * (progress - displayProgress) - damping * progressVelocity)
+            displayProgress += h * progressVelocity
+            dt -= h
+        }
+        displayProgress = displayProgress.coerceIn(0f, 1f)
+        if (kotlin.math.abs(progress - displayProgress) < 0.003f &&
+            kotlin.math.abs(progressVelocity) < 0.01f
+        ) {
+            displayProgress = progress
+            progressVelocity = 0f
+        }
+        val p = displayProgress
+        if (p <= 0.005f && progress == 0f) {
+            displayProgress = 0f
+            progressVelocity = 0f
+            box.set(live)
+            (owner.call("getCurrentCropRect") as RectF).roundOut(crop)
+            return
+        }
+        val rw = root?.rootView?.width?.toFloat() ?: 0f
+        val rh = root?.rootView?.height?.toFloat() ?: 0f
+        val dw = displayW.takeIf { it > 0f } ?: rw
+        val dh = displayH.takeIf { it > 0f } ?: rh
         val dest =
             if (split) {
-                val w = root!!.rootView.width.toFloat()
-                val h = root!!.rootView.height.toFloat()
-                RectF(.05f * w, .065f * h, .95f * w, .47f * h)
+                if (dw > dh) {
+                    RectF(.035f * dw, .06f * dh, .48f * dw, .94f * dh)
+                } else {
+                    RectF(.05f * dw, .065f * dh, .95f * dw, .47f * dh)
+                }
             } else mini
-        box.interpolate(live, dest, p)
-        val scale = maxOf(box.width() / live.width(), box.height() / live.height())
         val source = owner.call("getCurrentCropRect") as RectF
-        val dx = (1 - box.width() / (live.width() * scale)) * source.width() / 2
-        val height = source.height() * box.height() / (live.height() * scale)
-        crop.set(
-            (source.left + dx).toInt(),
-            source.top.toInt(),
-            (source.right - dx).toInt(),
-            (source.top + height).toInt(),
-        )
-        matrix.postScale(scale, scale, live.centerX(), live.top)
-        matrix.postTranslate(box.centerX() - live.centerX(), box.top - live.top)
-        radius = if (flymeSwipe) mix(radius, minOf(box.width(), box.height()) / 16f, p)
-            else mix(radius, (if (split) 20 else 12) * host.app.resources.displayMetrics.density, p)
-        applyFrame(surface)
-        if (!flymeSwipe && target != 0)
-            host.signal("outline", taskId) {
-                putExtra("rect", RectF(box))
-                putExtra("radius", radius)
+        matrix.getValues(matrixValues)
+        val rotated =
+            kotlin.math.abs(matrixValues[Matrix.MSKEW_X]) > 0.01f ||
+                kotlin.math.abs(matrixValues[Matrix.MSKEW_Y]) > 0.01f
+        val axisMismatch =
+            (source.width() > source.height()) != (live.width() > live.height())
+        val displayRot =
+            if (axisMismatch && !rotated && source.width() > source.height() && rw > 0f && rh > 0f && rw < rh) {
+                if (displayRotation == Surface.ROTATION_90 || displayRotation == Surface.ROTATION_270) {
+                    displayRotation
+                } else {
+                    runCatching {
+                        owner.field("mOrientationState")?.call("getDisplayRotation") as? Int
+                    }.getOrNull()
+                        ?.takeIf { it == Surface.ROTATION_90 || it == Surface.ROTATION_270 }
+                        ?: Surface.ROTATION_90
+                }
+            } else -1
+        val startBox =
+            if (displayRot >= 0) {
+                if (displayRot == Surface.ROTATION_270) {
+                    RectF(rh - live.bottom, live.left, rh - live.top, live.right)
+                } else {
+                    RectF(live.top, rw - live.right, live.bottom, rw - live.left)
+                }
+            } else if (axisMismatch && source.height() > 0f) {
+                val h = live.width() * source.height() / source.width()
+                RectF(live.left, live.centerY() - h / 2f, live.right, live.centerY() + h / 2f)
+            } else live
+        box.interpolate(startBox, dest, p)
+        if (rotated || axisMismatch) {
+            val aspect = box.width() / box.height()
+            val srcAspect = source.width() / source.height()
+            if (srcAspect > aspect) {
+                val keepW = source.height() * aspect
+                val insetX = (source.width() - keepW) / 2f
+                crop.set(
+                    (source.left + insetX).toInt(),
+                    source.top.toInt(),
+                    (source.right - insetX).toInt(),
+                    source.bottom.toInt(),
+                )
+            } else {
+                val keepH = source.width() / aspect
+                crop.set(
+                    source.left.toInt(),
+                    source.top.toInt(),
+                    source.right.toInt(),
+                    (source.top + keepH).toInt(),
+                )
             }
+            cropRectF.set(crop)
+            matrix.mapRect(mapped, cropRectF)
+            if (!mapped.isEmpty) {
+                val scale = maxOf(box.width() / mapped.width(), box.height() / mapped.height())
+                matrix.postScale(scale, scale, mapped.centerX(), mapped.top)
+                matrix.postTranslate(box.centerX() - mapped.centerX(), box.top - mapped.top)
+            }
+        } else {
+            val scale = maxOf(box.width() / live.width(), box.height() / live.height())
+            val dx = (1 - box.width() / (live.width() * scale)) * source.width() / 2
+            val height = source.height() * box.height() / (live.height() * scale)
+            crop.set(
+                (source.left + dx).toInt(),
+                source.top.toInt(),
+                (source.right - dx).toInt(),
+                (source.top + height).toInt(),
+            )
+            matrix.postScale(scale, scale, live.centerX(), live.top)
+            matrix.postTranslate(box.centerX() - live.centerX(), box.top - live.top)
+        }
+        val display = root?.rootWindowInsets?.let { insets ->
+            maxOf(
+                insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
+            ).toFloat()
+        } ?: 0f
+        val short = minOf(root?.rootView?.width ?: 0, root?.rootView?.height ?: 0).toFloat()
+        val targetRadius = if (flymeSwipe) {
+            val fallback = minOf(box.width(), box.height()) / 16f
+            if (display > 0f && short > 0f) (display * (minOf(box.width(), box.height()) / short)).coerceIn(fallback, display) else fallback
+        } else if (split) 20 * host.app.resources.displayMetrics.density else {
+            val base = 12 * host.app.resources.displayMetrics.density
+            if (display > 0f && short > 0f) (display * dest.width() / short).coerceIn(base, display) else base
+        }
+        radius = mix(radius, targetRadius, p)
+        applyFrame(surface)
+        if (!flymeSwipe && target != 0) {
+            val changed =
+                lastOutline.isEmpty ||
+                    kotlin.math.abs(box.left - lastOutline.left) > 0.5f ||
+                    kotlin.math.abs(box.top - lastOutline.top) > 0.5f ||
+                    kotlin.math.abs(box.right - lastOutline.right) > 0.5f ||
+                    kotlin.math.abs(box.bottom - lastOutline.bottom) > 0.5f ||
+                    kotlin.math.abs(radius - lastOutlineRadius) > 0.5f
+            if (changed) {
+                lastOutline.set(box)
+                lastOutlineRadius = radius
+                host.signal("outline", taskId) {
+                    putExtra("rect", RectF(box))
+                    putExtra("radius", radius)
+                }
+            }
+        }
     }
 
     private fun applyFrame(surface: Any) {
@@ -425,6 +560,14 @@ private class OverviewGesture(private val host: Quickstep) {
                 bounds = viewport
                 downX = e.x - (bounds?.left ?: 0f)
                 downY = e.y - (bounds?.top ?: 0f)
+                val size = Point()
+                val disp = host.app.getSystemService(android.hardware.display.DisplayManager::class.java)
+                    ?.getDisplay(Display.DEFAULT_DISPLAY)
+                @Suppress("DEPRECATION")
+                disp?.getRealSize(size)
+                displayW = size.x.toFloat()
+                displayH = size.y.toFloat()
+                displayRotation = disp?.rotation ?: Surface.ROTATION_0
             }
             MotionEvent.ACTION_MOVE -> {
                 if (e.pointerCount != 1) {
@@ -435,12 +578,19 @@ private class OverviewGesture(private val host: Quickstep) {
                 val view = interaction.field("mRecentsView") as? View ?: return
                 // Quickstep's gesture monitor receives display coordinates, while
                 // SystemUI's preview and both targets live inside the scaled area.
-                val w = bounds?.width() ?: view.rootView.width.toFloat()
-                val h = bounds?.height() ?: view.rootView.height.toFloat()
+                val w =
+                    bounds?.width()
+                        ?: displayW.takeIf { it > 0f }
+                        ?: view.rootView.width.toFloat()
+                val h =
+                    bounds?.height()
+                        ?: displayH.takeIf { it > 0f }
+                        ?: view.rootView.height.toFloat()
                 if (w == 0f || h == 0f) return
                 val x = e.x - (bounds?.left ?: 0f)
                 val y = e.y - (bounds?.top ?: 0f)
                 val flyme = flymeSwipe
+                val wide = w > h
                 if (!armed) {
                     if (downY - y < h * .20f) return
                     handler = interaction
@@ -450,7 +600,11 @@ private class OverviewGesture(private val host: Quickstep) {
                             ?: state.call("getRunningTask")?.call("getTaskId") as? Int
                             ?: -1
                     if (taskId < 0) return
-                    val corner = x > w * .64f && x - downX > w * .08f && y < h * .54f
+                    val cornerEdge = if (wide) .38f else .36f
+                    val corner =
+                        (x > w * (1 - cornerEdge) && x - downX > w * .08f ||
+                            x < w * cornerEdge && downX - x > w * .08f) &&
+                            y < h * .54f
                     val paused = interaction.field("mHasMotionEverBeenPaused") == true
                     if (flyme) {
                         if (y > h * .40f) return
@@ -472,18 +626,22 @@ private class OverviewGesture(private val host: Quickstep) {
                 // Commit when the finger reaches the preview card, not the status bar.
                 val cardHeight = h * .25f
                 val commitY = if (flyme) cardHeight + h * .05f else 0f
+                val triggerEdge = if (wide) .36f else .30f
+                val triggerY = maxOf(h * .25f, 480f * minOf(w, h) / 1200f)
                 val next =
                     when {
                         flyme -> if (y <= commitY) 1 else 0
-                        y > h * .25f -> 0
-                        x > w * .70f -> 1
-                        x < w * .30f -> -1
+                        y > triggerY -> 0
+                        x > w * (1 - triggerEdge) -> 1
+                        x < w * triggerEdge -> -1
                         else -> 0
                     }
                 val nx = x / w
                 val ny = y / h
-                split = !flyme && nx < .5f
+                if (displayProgress <= 0.02f) split = !flyme && nx < .5f
                 val distance = if (split) 1 - nx else nx
+                val rampStart = if (wide) .58f else .64f
+                val rampSpan = if (wide) .22f else .28f
                 // Flyme keeps a scaled live card under the finger until release.
                 // No edge destination or split-screen target during the drag.
                 val u = if (flyme) {
@@ -494,7 +652,7 @@ private class OverviewGesture(private val host: Quickstep) {
                     mini.set(cx - halfW, top, cx + halfW, top + 2 * halfH)
                     ((h * .40f - y) / (h * .40f - commitY)).coerceIn(0f, 1f)
                 }
-                    else minOf((distance - .64f) / .20f, (.54f - ny) / .38f).coerceIn(0f, 1f)
+                    else minOf((distance - rampStart) / rampSpan, (.54f - ny) / .38f).coerceIn(0f, 1f)
                 progress = u * u * (3 - 2 * u)
                 if (target == next) return
                 target = next
@@ -561,6 +719,11 @@ private class OverviewGesture(private val host: Quickstep) {
         simulator = null
         mini.setEmpty()
         progress = 0f
+        displayProgress = 0f
+        progressVelocity = 0f
+        lastFrameNs = 0L
+        lastOutline.setEmpty()
+        lastOutlineRadius = -1f
         root = null
         armed = false
     }
